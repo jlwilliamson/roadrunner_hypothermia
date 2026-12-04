@@ -1,6 +1,6 @@
 # Greater Roadrunner Heterothermy
 
-## Williamson et al. 2026, Climate-driven variation in use of heterothermy by Greater Roadrunners, Journal of Thermal Biology
+## Williamson et al. 2026, Climate-driven variation in use of heterothermy by Greater Roadrunners, Journal of Thermal Biology (10.1016/j.jtherbio.2026.104635)
 
 # CODE
 **File name:** 1_RR_Hypothermia_ProcessingStats_git.Rmd
