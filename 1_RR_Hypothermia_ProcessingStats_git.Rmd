@@ -1,0 +1,3103 @@
+---
+title: "Roadrunner Hypothermia - Processing Stats"
+author: "Jessie Williamson"
+date: "Created: 2020-06-17; last revised 2026-12-04"
+output: html_document
+---
+
+The following script details analysis for Williamson et al. on facultative hypothermia in the Greater Roadrunner (*Geococcyx californianus*). 
+
+In this script, raw data are read in and processed to estimate duration and extent of facultative hypothermia, warming and cooling rates, etc. 
+
+Note that we changed the term 'facultative hypothermia' to 'heterothermy' in the *Journal of Thermal Biology* manuscript during revision, in order to be consistent with updated terminology in the field; however, there are still instances in which 'facultative hypothermia' is used in the code. 
+
+-----
+
+```{R, echo=FALSE}
+# I set some GLOBAL R chunk options here.
+#   (to hide this message add "echo=FALSE" to the code chunk options)
+
+knitr::opts_chunk$set(comment = NA, message = FALSE, warning = FALSE, width = 100)
+knitr::opts_chunk$set(fig.align = "center", fig.height = 4, fig.width = 6)
+
+#knitr::opts_chunk$set(cache = TRUE, autodep=TRUE)
+knitr::opts_chunk$set(cache = TRUE, autodep=TRUE)
+```
+
+
+# Load packages
+```{R}
+library(car)
+library(GGally)
+library(Hmisc)
+library(gridExtra)
+library(stats)
+library(gplots)
+library(ggplot2)
+library(stats4) # Forces knitr to work when it's being wonky
+
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(tibble)
+```
+
+
+---
+
+# Clear workspace and set WD
+```{R}
+rm(list=ls(all=TRUE)) # clear workspace 
+setwd("/Users/Jessie/Dropbox (MSBbirds)/Rdirectory/Roadrunner_FacultativeHypothermia")
+```
+
+
+# Load in data 
+```{r}
+source("ada_functions.R") # Load useful functions (Erik's ADA functions for clean & collated lm diag plots)
+
+# Read in individual roadrunner raw data files: time/date stamps and temp values every 5 mins from implanted iButtons
+rr1 <- read.csv("rr1_raw_data.csv") 
+rr2 <- read.csv("rr2_raw_data.csv") 
+rr3 <- read.csv("rr3_raw_data.csv")
+rr4 <- read.csv("rr4_raw_data.csv")
+
+# Read in raw ambient weather data: time/date stamps and temp values every 5 minutes from ambient iButton
+ambient <- read.csv("ambient_raw_data.csv")
+
+# Read in Vehrencamp minmax data, extracted from Fig. 2 of Vehrencamp 1982 w/ WebPlotDigitizer
+ca_minmax <- read.csv("Vehrencamp_minmax.csv")
+
+# Quickly remove any NAs that snuck into datasets because of .xlsx/.csv import (shouldn't be any): 
+rr1 <- na.omit(rr1)
+rr2 <- na.omit(rr2)
+rr3 <- na.omit(rr3)
+rr4 <- na.omit(rr4)
+ambient <- na.omit(ambient)
+```
+
+
+# Wrangle dates and times for RR and ambient data
+```{r}
+tz_local <- "America/Denver"
+options(tz = tz_local)
+
+# Parse ONLY character timestamps; never convert POSIXct timestamps
+parse_local_dt <- function(x, tz = tz_local) {
+  if (inherits(x, "POSIXt")) return(as.POSIXct(x))  # leave as-is (no shifting)
+  x <- trimws(as.character(x))
+  dt <- suppressWarnings(parse_date_time(
+    x,
+    orders = c("mdy HM", "mdy HMS", "ymd HM", "ymd HMS", "mdy IMp", "ymd IMp", "mdy I:Mp", "ymd I:Mp"),
+    tz = tz
+  ))
+  dt
+}
+
+standardize_ibutton_simple <- function(df, tz = tz_local) {
+  df <- df %>%
+    mutate(
+      date_time = parse_local_dt(date_time, tz),
+      # make the DATE match the *printed local clock time* of date_time
+      # this avoids any hidden tz attribute surprises
+      date = as.Date(format(date_time, tz = tz, usetz = FALSE)),
+      time = format(date_time, tz = tz, format = "%H:%M", usetz = FALSE),
+      temp = as.numeric(temp)
+    )
+
+# fail if any non-empty strings failed to parse
+  bad <- df %>%
+    filter(is.na(date_time) & !is.na(temp)) %>%   # temp present but datetime missing is a red flag
+    slice_head(n = 30)
+  if (nrow(bad) > 0) {
+    stop("Some date_time values failed to parse. Inspect your raw date_time strings in this df.")
+  }
+  if (!("rowID" %in% names(df))) df$rowID <- seq_len(nrow(df))
+  df
+}
+
+# Apply to each bird + ambient
+rr1 <- standardize_ibutton_simple(rr1, tz_local)
+rr2 <- standardize_ibutton_simple(rr2, tz_local)
+rr3 <- standardize_ibutton_simple(rr3, tz_local)
+rr4 <- standardize_ibutton_simple(rr4, tz_local)
+ambient <- standardize_ibutton_simple(ambient, tz_local)
+
+# Drop optional columns if present
+drop_cols <- c("period", "daylight_savings")
+rr1 <- rr1 %>% select(-any_of(drop_cols))
+rr2 <- rr2 %>% select(-any_of(drop_cols))
+rr3 <- rr3 %>% select(-any_of(drop_cols))
+rr4 <- rr4 %>% select(-any_of(drop_cols))
+ambient <- ambient %>% select(-any_of(drop_cols))
+
+# Combine
+rr_all_raw <- bind_rows(rr1, rr2, rr3, rr4)
+
+# Check that date matches date_time for late-night points
+rr_all_raw %>%
+  mutate(date_from_dt = as.Date(format(date_time, tz = tz_local))) %>%
+  summarise(any_mismatch = any(date != date_from_dt, na.rm = TRUE))
+# We get any_mismatch = FALSE, so all good 
+```
+
+
+# Sum total days before any filtering 
+```{r}
+local_summary <- rr_all_raw %>%
+  mutate(
+    date_local = as.Date(lubridate::with_tz(date_time, tz_local)) # define "day" explicitly in local time
+  ) %>% summarise(
+    n_days_local = dplyr::n_distinct(date_local),
+    n_obs        = dplyr::n()
+  )
+local_summary
+
+write.csv(rr_all_raw, "AllRoadrunnerData_unfiltered_2025-12-30.csv", row.names = FALSE)
+
+# REMEMBER THAT THIS IS BEFORE FILTERING. 
+
+# Now compute the number of days per bird:
+rr_days_per_indiv <- rr_all_raw %>%
+  mutate(date = as.Date(with_tz(date_time, "America/Denver"))) %>%
+  distinct(indivID, date) %>%
+  count(indivID, name = "n_days")
+rr_days_per_indiv
+
+rr_all_raw %>%
+  count(indivID, name="n_recordings")
+
+rr_all_raw %>%
+  mutate(date_from_dt=as.Date(format(date_time, tz=tz_local))) %>%
+  group_by(indivID) %>%
+  summarise(
+    n_recordings=n(),
+    any_mismatch=any(date != date_from_dt, na.rm=TRUE),
+    .groups="drop"
+  )
+```
+
+
+# Remove observations from incomplete days (i.e., initial capture & missing iButton days for RR2); then merge filtered RR datasets
+We dropped the first 24 hours for each bird to rule out surgery effects. 
+We also dropped 3/16-3/20 for RR2 to correspond with when we have no ambient data 
+```{r}
+# Remove observations from incomplete days (LOCAL time only)
+# Drop first 24 hours after capture (per bird)
+# Drop RR2 gap (3/16–3/20) due to missing ambient data
+
+# check: date_time should already be POSIXct in local tz
+stopifnot(inherits(rr_all_raw$date_time, "POSIXct"))
+
+# Drop first 24 hours after first recording, per bird (LOCAL time)
+rr_all <- rr_all_raw %>%
+  group_by(indivID) %>%
+  mutate(t0 = min(date_time, na.rm = TRUE)) %>%
+  filter(date_time >= t0 + hours(24)) %>%
+  ungroup() %>%
+  select(-t0)
+
+# RR2-specific gap exclusion (LOCAL calendar dates)
+rr_all <- rr_all %>%
+  mutate(date = as.Date(date_time)) %>%
+  filter(
+    !(indivID == "rr2" &
+      date >= as.Date("2019-03-16") &
+      date <= as.Date("2019-03-20"))
+  ) %>%
+  select(-date)
+
+# Final check (LOCAL dates)
+rr_all %>%
+  summarise(
+    n_days = n_distinct(as.Date(date_time)),
+    n_obs  = n()
+  )
+
+# Now compute the number of days per bird:
+rr_days_per_indiv_final <- rr_all %>%
+  mutate(date = as.Date(with_tz(date_time, "America/Denver"))) %>%
+  distinct(indivID, date) %>%
+  count(indivID, name = "n_days")
+rr_days_per_indiv_final
+
+# Optional: rows dropped per bird
+rr_all_raw %>%
+  count(indivID, name = "before") %>%
+  left_join(rr_all %>% count(indivID, name = "after"), by = "indivID") %>%
+  mutate(dropped = before - after)
+
+# Write output
+# THIS IS FILTERED DATASET YOU'LL USE FOR DOWNSTREAM ANALYSES (rr_all)
+write.csv(rr_all,"AllRoadrunnerData_filtered_2025-12-30.csv", row.names = FALSE)
+```
+
+
+# Double check that ambient data and RR data match
+i.e., no extra time stamps with daylight savings time, no missing times, etc
+```{r}
+tz_local <- "America/Denver"
+
+# parse character datetimes (LOCAL)
+parse_dt_local <- function(x, tz = tz_local) {
+  x <- trimws(as.character(x))
+  suppressWarnings(parse_date_time(
+    x,
+    orders = c(
+      "mdy HM", "mdy HMS",
+      "ymd HM", "ymd HMS",
+      "mdy IMp", "mdy I:Mp",
+      "ymd IMp", "ymd I:Mp"
+    ),
+    tz = tz
+  ))
+}
+
+# RR times (LOCAL)
+rr_times <- rr_all %>%
+  mutate(
+    dt_local = if (is.character(date_time)) {
+      parse_dt_local(date_time, tz_local)
+    } else {
+      as.POSIXct(date_time)  # already local POSIXct from your standardization
+    }
+  )
+
+# show any unparsed RR strings (if any)
+bad_rr <- rr_times %>%
+  filter(is.na(dt_local) & !is.na(date_time) & trimws(as.character(date_time)) != "") %>%
+  distinct(date_time) %>%
+  slice_head(n = 30)
+
+if (nrow(bad_rr) > 0) {
+  message("RR date_time strings that failed to parse (showing up to 30):")
+  print(bad_rr)
+  stop("Fix RR date_time parsing before doing timestamp matching.")
+}
+
+rr_times <- rr_times %>%
+  mutate(dt5 = floor_date(dt_local, unit = "5 minutes")) %>%
+  distinct(dt5)
+
+# Ambient times (LOCAL)
+amb_times <- ambient %>%
+  mutate(
+    dt_local = if (is.character(date_time)) {
+      parse_dt_local(date_time, tz_local)
+    } else {
+      as.POSIXct(date_time)  # already local POSIXct from your standardization
+    }
+  )
+
+bad_amb <- amb_times %>%
+  filter(is.na(dt_local) & !is.na(date_time) & trimws(as.character(date_time)) != "") %>%
+  distinct(date_time) %>%
+  slice_head(n = 30)
+
+if (nrow(bad_amb) > 0) {
+  message("Ambient date_time strings that failed to parse (showing up to 30):")
+  print(bad_amb)
+  stop("Fix ambient date_time parsing before doing timestamp matching.")
+}
+
+amb_times <- amb_times %>% mutate(dt5 = floor_date(dt_local, unit = "5 minutes")) %>% distinct(dt5)
+
+# Compare the two (LOCAL dt5 grid)
+summary_match <- tibble::tibble(
+  rr_n = nrow(rr_times),
+  amb_n = nrow(amb_times),
+  in_rr_not_amb = nrow(anti_join(rr_times, amb_times, by = "dt5")),
+  in_amb_not_rr = nrow(anti_join(amb_times, rr_times, by = "dt5")),
+  intersection  = nrow(inner_join(rr_times, amb_times, by = "dt5"))
+)
+summary_match
+
+# Coverage ranges (LOCAL)
+rr_range  <- range(rr_all$date_time, na.rm = TRUE); rr_range
+amb_range <- range(ambient$date_time, na.rm = TRUE); amb_range
+```
+
+
+# Merge filtered RR data (rr_all) with ambient data (ambient_df_all)
+Our RR data and ambient data don't have identical timestamps. This is fine, but we want to make sure to joint them at their *closest* timestamp. i.e., if RR has 21:05 and ambient has 21:03 and 21:08, we want to joint them at 21:05 (for RR) and 21:03 (for ambient). 
+```{r}
+tz_local <- "America/Denver"
+
+# Prep vectors (LOCAL)
+rr <- rr_all %>%
+  mutate(dt_rr = as.POSIXct(date_time, tz = tz_local)) %>%
+  arrange(dt_rr)
+
+amb <- ambient %>%
+  mutate(
+    dt_amb = as.POSIXct(date_time, tz = tz_local),
+    ta     = as.numeric(temp)
+  ) %>%
+  arrange(dt_amb) %>%
+  distinct(dt_amb, .keep_all = TRUE)
+
+rr_time  <- rr$dt_rr
+amb_time <- amb$dt_amb
+
+# For each RR timestamp, find nearest ambient timestamp index
+# i = first ambient time >= rr_time (via findInterval + 1)
+i_right <- findInterval(rr_time, amb_time) + 1L
+i_left  <- pmax(i_right - 1L, 1L)
+i_right <- pmin(i_right, length(amb_time))
+
+# choose closer of left vs right; tie -> left (earlier)
+d_left  <- abs(as.numeric(rr_time - amb_time[i_left]))
+d_right <- abs(as.numeric(amb_time[i_right] - rr_time))
+
+idx <- ifelse(d_left <= d_right, i_left, i_right)
+
+# Bind ambient match back onto RR
+rr_all_amb <- rr %>%
+  mutate(
+    dt_amb_match = amb_time[idx],
+    ta           = amb$ta[idx],
+    dt_diff_min  = abs(as.numeric(dt_rr - dt_amb_match)) / 60
+  )
+
+# Summary
+print(rr_all_amb %>%
+  summarise(
+    n_rr = n(),
+    max_abs_diff_min  = max(dt_diff_min, na.rm = TRUE),
+    mean_abs_diff_min = mean(dt_diff_min, na.rm = TRUE),
+    p95_abs_diff_min  = quantile(dt_diff_min, 0.95, na.rm = TRUE)
+  ))
+
+# inspect worst matches
+rr_all_amb %>%
+  arrange(desc(dt_diff_min)) %>%
+  select(indivID, dt_rr, dt_amb_match, dt_diff_min, ta) %>%
+  slice_head(n = 30)
+
+# rr_all_amb is joint NM RR and ambient dataset that we want to use moving downstream.
+```
+
+
+
+### MAKE MINMAX DATASET IN PREP FOR COOLING AND REWARMING RATES (and downstream modeling)
+
+# Now make minmax datasets: Take minmax_nm, minmax_ca, and master minmax
+```{r}
+library(dplyr)
+library(lubridate)
+
+tz_local <- "America/Denver"
+options(tz = tz_local)
+
+
+# NEW MEXICO: build daily Tb/Ta minmax from rr_all_amb
+# one min + one max per bird per LOCAL day
+# Tbflux = tbmax - tbmin
+# Taflux = tamax - tamin
+
+stopifnot(exists("rr_all_amb"))
+
+# Pick the timestamp column we actually have
+dt_col <- dplyr::case_when(
+  "dt_rr"     %in% names(rr_all_amb) ~ "dt_rr",
+  "date_time" %in% names(rr_all_amb) ~ "date_time",
+  TRUE ~ NA_character_
+)
+if (is.na(dt_col)) stop("rr_all_amb must have either dt_rr or date_time.")
+
+minmax_nm <- rr_all_amb %>%
+  mutate(
+    dt_local = as.POSIXct(.data[[dt_col]], tz = tz_local),
+    date     = as.Date(format(dt_local, tz = tz_local, usetz = FALSE)),
+    tb       = as.numeric(temp),          # roadrunner body temp (your RR column is 'temp')
+    ta       = as.numeric(ta)             # ambient temp matched to RR
+  ) %>%
+  # attach metadata (edit here if you change IDs/sex/season)
+  mutate(
+    state  = "newmexico",
+    sex    = case_when(
+      indivID == "rr1" ~ "female",
+      indivID %in% c("rr2","rr3","rr4") ~ "male",
+      TRUE ~ NA_character_),
+    season = case_when(
+      indivID %in% c("rr1","rr2") ~ "spring",
+      indivID %in% c("rr3","rr4") ~ "winter",
+      TRUE ~ NA_character_)) %>%
+  group_by(indivID, sex, season, state, date) %>%
+  summarise(
+    tbmin = min(tb, na.rm = TRUE),
+    tbmax = max(tb, na.rm = TRUE),
+    tamin = min(ta, na.rm = TRUE),
+    tamax = max(ta, na.rm = TRUE),
+    .groups = "drop") %>%
+  mutate(
+    tbflux = tbmax - tbmin,
+    taflux = tamax - tamin) %>%
+  # hard fail if any daily Ta is missing after merge (shouldn’t happen if nearest-join worked)
+  filter(!is.na(tbmin) & !is.na(tbmax) & !is.na(tamin) & !is.na(tamax)) %>%
+  arrange(season, indivID, date)
+
+# CALIFORNIA: clean Vehrencamp daily minmax to match structure
+# already daily min/max; recompute flux
+
+stopifnot(exists("ca_minmax"))
+
+minmax_ca <- ca_minmax %>%
+  mutate(
+    date  = as.Date(date),
+    state = if ("state" %in% names(.)) as.character(state) else "california",
+    indivID = if ("indivID" %in% names(.)) as.character(indivID) else "ca",
+    sex     = if ("sex" %in% names(.)) as.character(sex) else NA_character_,
+    season  = if ("season" %in% names(.)) as.character(season) else NA_character_,
+    tbmin = as.numeric(tbmin),
+    tbmax = as.numeric(tbmax),
+    tamin = as.numeric(tamin),
+    tamax = as.numeric(tamax)) %>%
+  mutate(
+    tbflux = tbmax - tbmin,
+    taflux = tamax - tamin) %>%
+  select(indivID, sex, season, state, date, tbmin, tbmax, tbflux, tamin, tamax, taflux) %>%
+  arrange(season, indivID, date)
+
+
+# MASTER: NM + CA
+minmax <- bind_rows(minmax_nm, minmax_ca) %>% arrange(state, season, indivID, date)
+
+# quick check
+print(minmax %>% count(state, indivID, season, name = "n_days"))
+write.csv(minmax, "Roadrunner_MinMaxData_NM-and-CA_2025-12-30.csv", row.names = FALSE)
+```
+
+
+# Update during revision: Largest reductions in normothermy and corresponding raw Tbs 
+Show the 10 largest reductions below normothermy, their corresponding raw minimum temperatures, and the dates
+```{r}
+# 10 largest reductions
+minmax_nm %>%
+  left_join(
+    normo %>%
+      select(indivID, normothermy_mean),
+    by = "indivID") %>%
+  mutate(
+    hypo_depth = normothermy_mean - tbmin) %>%
+  arrange(desc(hypo_depth)) %>%
+  select(
+    indivID, date, tbmin,
+    normothermy_mean, hypo_depth) %>%
+  head(10)
+```
+
+
+
+# Now this version makes a minmax but adds in a 'ta_at_tbmin' for the exact Ta that corresponds to TbMin. This is for reviewer 2 during J. Thermal Bio revision.
+```{r}
+
+tz_local <- "America/Denver"
+options(tz = tz_local)
+
+# NEW MEXICO: build daily Tb/Ta minmax from rr_all_amb
+# one min + one max per bird per LOCAL day
+# ta_at_tbmin = exact Ta matched to the timestamp of TbMin
+# Tbflux = tbmax - tbmin
+# Taflux = tamax - tamin
+
+stopifnot(exists("rr_all_amb"))
+
+# Pick the timestamp column you actually have
+dt_col <- dplyr::case_when(
+  "dt_rr"     %in% names(rr_all_amb) ~ "dt_rr",
+  "date_time" %in% names(rr_all_amb) ~ "date_time",
+  TRUE ~ NA_character_)
+
+if (is.na(dt_col)) stop("rr_all_amb must have either dt_rr or date_time.")
+
+minmax_nm <- rr_all_amb %>%
+  mutate(
+    dt_local = as.POSIXct(.data[[dt_col]], tz = tz_local),
+    date     = as.Date(format(dt_local, tz = tz_local, usetz = FALSE)),
+    tb       = as.numeric(temp),          # roadrunner body temp
+    ta       = as.numeric(ta)             # ambient temp matched to RR timestamp
+  ) %>%
+  # attach metadata 
+  mutate(
+    state = "newmexico",
+    sex = case_when(
+      indivID == "rr1" ~ "female",
+      indivID %in% c("rr2","rr3","rr4") ~ "male",
+      TRUE ~ NA_character_),
+    season = case_when(
+      indivID %in% c("rr1","rr2") ~ "spring",
+      indivID %in% c("rr3","rr4") ~ "winter",
+      TRUE ~ NA_character_)) %>%
+  group_by(indivID, sex, season, state, date) %>%
+  summarise(
+    tbmin       = min(tb, na.rm = TRUE),
+    tbmax       = max(tb, na.rm = TRUE),
+    tamin       = min(ta, na.rm = TRUE),
+    tamax       = max(ta, na.rm = TRUE),
+    ta_at_tbmin = ta[which.min(tb)], # Extract ambient temperature at the first timestamp where daily TbMin occurs
+    .groups = "drop") %>%
+  mutate(
+    tbflux = tbmax - tbmin,
+    taflux = tamax - tamin) %>%
+  # hard fail if any daily Tb/Ta value is missing after merge
+  filter(
+    !is.na(tbmin) &
+    !is.na(tbmax) &
+    !is.na(tamin) &
+    !is.na(tamax) &
+    !is.na(ta_at_tbmin)) %>%
+  arrange(season, indivID, date)
+
+# determine whether any bird-days have multiple identical TbMin observations
+# ta_at_tbmin above uses the FIRST occurrence if TbMin is tied.
+
+tbmin_ties <- rr_all_amb %>%
+  mutate(
+    dt_local = as.POSIXct(.data[[dt_col]], tz = tz_local),
+    date     = as.Date(format(dt_local, tz = tz_local, usetz = FALSE)),
+    tb       = as.numeric(temp)
+  ) %>%
+  group_by(indivID, date) %>%
+  summarise(
+    tbmin   = min(tb, na.rm = TRUE),
+    n_tbmin = sum(tb == min(tb, na.rm = TRUE), na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(indivID, date)
+
+# Show only dates with tied TbMin values
+print(tbmin_ties[tbmin_ties$n_tbmin > 1, ])
+
+
+# CALIFORNIA: clean Vehrencamp daily minmax to match structure
+# already daily min/max
+# ta_at_tbmin is not available unless separately extracted
+# from the original Vehrencamp figure/data
+# recompute flux
+
+stopifnot(exists("ca_minmax"))
+
+minmax_ca <- ca_minmax %>%
+  mutate(
+    date    = as.Date(date),
+    state   = if ("state" %in% names(.)) as.character(state) else "california",
+    indivID = if ("indivID" %in% names(.)) as.character(indivID) else "ca",
+    sex     = if ("sex" %in% names(.)) as.character(sex) else NA_character_,
+    season  = if ("season" %in% names(.)) as.character(season) else NA_character_,
+    tbmin   = as.numeric(tbmin),
+    tbmax   = as.numeric(tbmax),
+    tamin   = as.numeric(tamin),
+    tamax   = as.numeric(tamax),
+
+    # We do not have matched 5-min Ta/Tb data for California
+    # so this cannot be calculated from the existing min/max dataset
+    ta_at_tbmin = NA_real_) %>%
+  mutate(
+    tbflux = tbmax - tbmin,
+    taflux = tamax - tamin) %>%
+  select(indivID, sex, season, state, date, tbmin, tbmax, tbflux, tamin,tamax, ta_at_tbmin, taflux) %>%
+  arrange(season, indivID, date)
+
+
+
+# MASTER: NM + CA
+minmax_reviewer <- bind_rows(minmax_nm, minmax_ca) %>%
+  arrange(state, season, indivID, date)
+
+
+# Quick check
+print(minmax_reviewer %>% count(state, indivID, season, name = "n_days"))
+
+# Inspect new variable for NM birds
+print(minmax_nm %>% select(indivID, date, tbmin, tamin, ta_at_tbmin) %>% arrange(indivID, date))
+
+# WRITE OUT FINAL FILE
+write.csv(minmax_reviewer, "Roadrunner_MinMaxData_NM-and-CA_REVIEWER_VERSION_2026-08-26.csv", row.names = FALSE)
+```
+
+
+# Mean TbFlux per season
+```{r}
+stopifnot(exists("minmax"))
+stopifnot(all(c("season","tbflux") %in% names(minmax)))
+
+tbflux_season_summary <- minmax %>%
+  filter(!is.na(tbflux), !is.na(season)) %>%
+  group_by(season) %>%
+  summarise(
+    n_days = n(),
+    mean_tbflux = mean(tbflux, na.rm = TRUE),
+    sd_tbflux   = sd(tbflux, na.rm = TRUE),
+    median_tbflux = median(tbflux, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(season)
+
+tbflux_season_summary
+```
+
+
+# Summary stats: nightly difference per bird between TbMin and TaMin and summary by season
+```{r}
+stopifnot(exists("minmax"))
+stopifnot(all(c("indivID","season","tbmin","tamin") %in% names(minmax)))
+
+# Per bird-night difference: TbMin - TaMin
+minmax_with_delta <- minmax %>%
+  mutate(
+    tbmin = as.numeric(tbmin),
+    tamin = as.numeric(tamin),
+    tbmin_minus_tamin = tbmin - tamin
+  )
+
+# Per-bird-night table
+tb_ta_nightly_diff <- minmax_with_delta %>%
+  select(indivID, season, date, tbmin, tamin, tbmin_minus_tamin) %>%
+  arrange(season, indivID, date)
+tb_ta_nightly_diff
+
+# Summarize by season (night = replicate)
+tb_ta_diff_season_summary <- minmax_with_delta %>%
+  filter(!is.na(tbmin_minus_tamin), !is.na(season)) %>%
+  group_by(season) %>%
+  summarise(
+    n_nights = n(),
+    mean_tbmin_minus_tamin = mean(tbmin_minus_tamin, na.rm = TRUE),
+    sd_tbmin_minus_tamin   = sd(tbmin_minus_tamin, na.rm = TRUE),
+    median_tbmin_minus_tamin = median(tbmin_minus_tamin, na.rm = TRUE),
+    iqr_tbmin_minus_tamin  = IQR(tbmin_minus_tamin, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(season)
+tb_ta_diff_season_summary
+```
+
+
+# Mean TbMin by season for NM vs CA birds
+```{r}
+library(dplyr)
+
+stopifnot(all(c("season","state","tbmin") %in% names(minmax)))
+
+tbmin_summary <- minmax %>%
+  filter(!is.na(tbmin)) %>%
+  group_by(state, season) %>%
+  summarise(
+    n_nights   = n(),
+    mean_tbmin = mean(tbmin, na.rm = TRUE),
+    sd_tbmin   = sd(tbmin, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(state, season)
+tbmin_summary
+
+# Extend this by adding in range:
+# Mean and range of nightly TbMin by season for NM roadrunners
+tbmin_season_summary <- minmax %>%
+  filter(
+    state == "newmexico",
+    !is.na(tbmin),
+    !is.na(season)
+  ) %>%
+  group_by(season) %>%
+  summarise(
+    n_nights   = n(),
+    mean_tbmin = mean(tbmin),
+    sd_tbmin   = sd(tbmin),
+    min_tbmin  = min(tbmin),
+    max_tbmin  = max(tbmin),
+    .groups = "drop"
+  ) %>%
+  arrange(season)
+
+tbmin_season_summary
+```
+
+
+# Differences between bird TbMin and TaMin across seasons
+```{r}
+library(dplyr)
+
+# Expect these columns in minmax:
+stopifnot(all(c("state","season","tbmin","tamin") %in% names(minmax)))
+
+tb_ta_diff_nightly <- minmax %>%
+  filter(!is.na(tbmin), !is.na(tamin)) %>%
+  mutate(
+    tb_ta_diff_C = tbmin - tamin
+  )
+
+tb_ta_diff_season_state <- tb_ta_diff_nightly %>%
+  group_by(state, season) %>%
+  summarise(
+    n_nights = n(),
+    mean_diff_C = mean(tb_ta_diff_C, na.rm = TRUE),
+    sd_diff_C   = sd(tb_ta_diff_C, na.rm = TRUE),
+    median_diff_C = median(tb_ta_diff_C, na.rm = TRUE),
+    IQR_diff_C    = IQR(tb_ta_diff_C, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(state, season)
+tb_ta_diff_season_state
+```
+
+
+# Differences in TbFlux across seasons and geography:
+```{r}
+tbflux_state_season <- minmax %>%
+  filter(!is.na(tbflux)) %>%
+  group_by(state, season) %>%
+  summarise(
+    n_nights = n(),
+    mean_tbflux = mean(tbflux, na.rm = TRUE),
+    sd_tbflux   = sd(tbflux, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(state, season)
+tbflux_state_season
+```
+
+
+-----
+
+# PLOT data to visualize time series (All birds, ambient below each bird)
+```{r}
+# PLOT data to visualize time series (All birds, ambient below each bird)
+# Two stacked time-series plots (14:00→14:00 panels; stacked date-range labels)
+# Ambient overlay (black, under Tb), drop specified panels, night shading (grey)
+# NO UTC anywhere; NO hypothermia bout rectangles
+
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(patchwork)
+library(tibble)
+
+rr_colors <- c(
+  "rr1" = "#FF8300",
+  "rr2" = "olivedrab3",
+  "rr3" = "slateblue3",
+  "rr4" = "darkturquoise"
+)
+
+drop_spring_labels <- c("Feb 22–23", "Mar 15–16", "Mar 16–17")
+drop_winter_labels <- c("Nov 17–18", "Dec 13–14", "Dec 14–15")
+
+drop_spring_dates <- as.Date("2019-02-23")  # drops Feb 23–24
+drop_winter_dates <- as.Date("2019-11-18")  # drops Nov 18–19
+
+rr_levels <- c("rr1","rr2","rr3","rr4")
+
+tz_local <- "America/Denver"
+options(tz = tz_local)
+
+`%||%` <- function(a,b) if (!is.null(a)) a else b
+
+# minutes since 14:00 start of panel (LOCAL only)
+mins_since_14 <- function(dt, plot_date) {
+  start <- as.POSIXct(paste(as.Date(plot_date), "14:00:00"), tz = tz_local)
+  dt_adj <- ifelse(dt < start, dt + days(1), dt)
+  as.numeric(difftime(dt_adj, start, units = "mins"))
+}
+
+make_range_label_plain <- function(d) {
+  d1 <- as.Date(d); d2 <- d1 + 1
+  m1 <- format(d1, "%b"); m2 <- format(d2, "%b")
+  day1 <- sub("^0","",format(d1,"%d")); day2 <- sub("^0","",format(d2,"%d"))
+  ifelse(m1 == m2,
+         paste0(m1, " ", day1, "\u2013", day2),
+         paste0(m1, " ", day1, "\u2013", m2, " ", day2))
+}
+
+range_labeller_stacked <- function(x) {
+  d1 <- as.Date(x); d2 <- d1 + 1
+  m1 <- format(d1, "%b"); m2 <- format(d2, "%b")
+  day1 <- sub("^0","",format(d1,"%d")); day2 <- sub("^0","",format(d2,"%d"))
+  ifelse(m1 == m2,
+         paste0(m1, "\n", day1, "\u2013", day2),
+         paste0(m1, "\n", day1, " \u2013 ", m2, " ", day2))
+}
+
+make_plot_date_14 <- function(dt) {
+  if_else(hour(dt) < 14, as.Date(dt) - 1L, as.Date(dt))
+}
+
+# pick roadrunner df safely
+pick_df <- function(name) {
+  if (!exists(name, inherits = TRUE)) return(NULL)
+  obj <- get(name, inherits = TRUE)
+  if (is.data.frame(obj) || tibble::is_tibble(obj)) return(obj)
+  NULL
+}
+
+rr_candidates <- c("rr_all", "df", "rr_bouts0")
+rr_list <- lapply(rr_candidates, pick_df)
+names(rr_list) <- rr_candidates
+rr_choice <- names(rr_list)[sapply(rr_list, function(x) is.data.frame(x) || tibble::is_tibble(x))][1]
+
+if (is.na(rr_choice) || length(rr_choice) == 0) {
+  if (all(c("rr1","rr2","rr3","rr4") %in% ls())) {
+    rr_dat <- bind_rows(get("rr1"), get("rr2"), get("rr3"), get("rr4"))
+    rr_choice <- "bind_rows(rr1..rr4)"
+  } else {
+    stop("No usable roadrunner data frame found.")
+  }
+} else {
+  rr_dat <- rr_list[[rr_choice]]
+}
+
+# ambient must be a data frame
+if (!exists("ambient")) stop("ambient not found in environment.")
+ambient_obj <- get("ambient")
+if (!(is.data.frame(ambient_obj) || tibble::is_tibble(ambient_obj))) {
+  stop("ambient exists but is not a data frame (name collision).")
+}
+ambient <- ambient_obj
+
+# COERCE TYPES (LOCAL ONLY — do not convert timezones here)
+rr_dat <- rr_dat %>%
+  mutate(
+    date_time = if (is.character(date_time)) {
+      suppressWarnings(parse_date_time(
+        trimws(date_time),
+        orders = c("mdy HM","mdy HMS","ymd HM","ymd HMS","mdy IMp","ymd IMp","mdy I:Mp","ymd I:Mp"),
+        tz = tz_local
+      ))
+    } else {
+      as.POSIXct(date_time)  # already local from your pipeline
+    },
+    indivID = as.character(indivID)
+  ) %>%
+  filter(!is.na(date_time), !is.na(temp))
+
+if (!("season" %in% names(rr_dat))) {
+  rr_dat <- rr_dat %>%
+    mutate(season = if_else(indivID %in% c("rr1","rr2"), "spring", "winter"))
+}
+
+ambient <- ambient %>%
+  mutate(
+    date_time = if (is.character(date_time)) {
+      suppressWarnings(parse_date_time(
+        trimws(date_time),
+        orders = c("mdy HM","mdy HMS","ymd HM","ymd HMS","mdy IMp","ymd IMp","mdy I:Mp","ymd I:Mp"),
+        tz = tz_local
+      ))
+    } else {
+      as.POSIXct(date_time)  # already local from your pipeline
+    }
+  ) %>%
+  filter(!is.na(date_time), !is.na(temp))
+
+# ROADRUNNER DATA (14:00→14:00 panels)
+plot_df <- rr_dat %>%
+  mutate(
+    plot_date = make_plot_date_14(date_time),
+    range_label_plain = make_range_label_plain(plot_date),
+    indivID = factor(indivID, levels = rr_levels),
+    x_14_min = mins_since_14(date_time, plot_date)
+  ) %>%
+  filter(
+    !(indivID %in% c("rr1","rr2") & range_label_plain %in% drop_spring_labels),
+    !(indivID %in% c("rr3","rr4") & range_label_plain %in% drop_winter_labels),
+    !(indivID %in% c("rr1","rr2") & plot_date %in% drop_spring_dates),
+    !(indivID %in% c("rr3","rr4") & plot_date %in% drop_winter_dates)
+  ) %>%
+  arrange(indivID, plot_date, date_time)
+
+has_normo <- "Tb_normo" %in% names(plot_df)
+if (has_normo) plot_df <- plot_df %>% mutate(hypo_threshold = Tb_normo - 4.1)
+
+write.csv(plot_df, "roadrunner_plot_df_2026-02-25.csv", row.names = FALSE)
+
+# AMBIENT DATA (same plot_date logic)
+ambient_df_all <- ambient %>%
+  mutate(
+    plot_date = make_plot_date_14(date_time),
+    x_14_min  = mins_since_14(date_time, plot_date)
+  ) %>%
+  arrange(plot_date, date_time)
+
+# SPLIT + MATCH AMBIENT TO PANELS PRESENT
+plot_df_spring <- plot_df %>% filter(indivID %in% c("rr1","rr2"))
+plot_df_winter <- plot_df %>% filter(indivID %in% c("rr3","rr4"))
+
+spring_dates <- sort(unique(plot_df_spring$plot_date))
+winter_dates <- sort(unique(plot_df_winter$plot_date))
+
+ambient_spring <- ambient_df_all %>% filter(plot_date %in% spring_dates)
+ambient_winter <- ambient_df_all %>% filter(plot_date %in% winter_dates)
+
+# NIGHT BACKGROUND RECTANGLES (GREY)
+night_rect_spring <- expand.grid(
+  indivID = factor(c("rr1","rr2"), levels = rr_levels),
+  plot_date = spring_dates
+) %>% as_tibble() %>%
+  mutate(xmin = 240, xmax = 1020, ymin = -Inf, ymax = Inf)  # 18:00→07:00
+
+night_rect_winter <- expand.grid(
+  indivID = factor(c("rr3","rr4"), levels = rr_levels),
+  plot_date = winter_dates
+) %>% as_tibble() %>%
+  mutate(xmin = 180, xmax = 1020, ymin = -Inf, ymax = Inf)  # 17:00→07:00
+
+# X-AXIS (14:00 → 14:00)
+x_breaks <- c(0, 360, 720, 1080, 1440)
+x_labels <- c("14:00", "20:00", "02:00", "08:00", "14:00")
+
+# PANEL A: SPRING
+p_spring <- ggplot() +
+  geom_rect(
+    data = night_rect_spring,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE, fill = "grey85", alpha = 0.6
+  ) +
+  geom_line(
+    data = ambient_spring,
+    aes(x = x_14_min, y = temp),
+    color = "black", linewidth = 0.35
+  ) +
+  geom_line(
+    data = plot_df_spring,
+    aes(x = x_14_min, y = temp, color = indivID),
+    linewidth = 0.5
+  ) +
+  { if (has_normo) geom_line(
+    data = plot_df_spring,
+    aes(x = x_14_min, y = hypo_threshold),
+    linetype = "dashed", linewidth = 0.5, color = "black"
+  ) } +
+  facet_grid(
+    indivID ~ plot_date, scales = "fixed",
+    labeller = labeller(plot_date = range_labeller_stacked)
+  ) +
+  scale_x_continuous(breaks = x_breaks, labels = x_labels, limits = c(0, 1440)) +
+  scale_color_manual(values = rr_colors) +
+  theme_classic() +
+  theme(
+    strip.background = element_blank(),
+    strip.text.x     = element_text(size = 9, lineheight = 0.9),
+    axis.text.x      = element_text(size = 7, angle = -45, hjust = 0),
+    panel.spacing.x  = unit(0.6, "lines"),
+    legend.position  = "none"
+  ) +
+  ggtitle("A") +
+  labs(x = "Time (local)", y = "Temperature (°C)")
+
+print(p_spring)
+
+# PANEL B: WINTER
+p_winter <- ggplot() +
+  geom_rect(
+    data = night_rect_winter,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE, fill = "grey85", alpha = 0.6
+  ) +
+  geom_line(
+    data = ambient_winter,
+    aes(x = x_14_min, y = temp),
+    color = "black", linewidth = 0.35
+  ) +
+  geom_line(
+    data = plot_df_winter,
+    aes(x = x_14_min, y = temp, color = indivID),
+    linewidth = 0.5
+  ) +
+  { if (has_normo) geom_line(
+    data = plot_df_winter,
+    aes(x = x_14_min, y = hypo_threshold),
+    linetype = "dashed", linewidth = 0.5, color = "black"
+  ) } +
+  facet_grid(
+    indivID ~ plot_date, scales = "fixed",
+    labeller = labeller(plot_date = range_labeller_stacked)
+  ) +
+  scale_x_continuous(breaks = x_breaks, labels = x_labels, limits = c(0, 1440)) +
+  scale_color_manual(values = rr_colors) +
+  theme_classic() +
+  theme(
+    strip.background = element_blank(),
+    strip.text.x     = element_text(size = 9, lineheight = 0.9),
+    axis.text.x      = element_text(size = 7, angle = -45, hjust = 0),
+    panel.spacing.x  = unit(0.6, "lines"),
+    legend.position  = "none"
+  ) +
+  ggtitle("B") +
+  labs(x = "Time (local)", y = "Temperature (°C)")
+
+print(p_winter)
+
+# STACK + SAVE
+p_stacked <- p_spring / p_winter
+print(p_stacked)
+
+# ggsave(
+#   p_stacked,
+#   filename = "AllRoadrunners_TbTimeSeries_14to14_FULL_SpringWinter_2025-12-29.pdf",
+#   height = 8, width = 16, units = "in"
+# )
+```
+
+
+# PLOT 2: Now re-plot these time series data but without ambient data (just plot roadrunner data)
+```{r}
+# PLOT 2: re-plot time series without ambient (Tb only)
+# Two stacked time-series plots (14:00→14:00 panels; stacked date-range labels)
+# Night shading (grey). NO hypothermia bout rectangles. NO UTC anywhere.
+
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(patchwork)
+library(tibble)
+
+rr_colors <- c(
+  "rr1" = "#FF8300",
+  "rr2" = "olivedrab3",
+  "rr3" = "slateblue3",
+  "rr4" = "darkturquoise"
+)
+
+drop_spring_labels <- c("Feb 22–23", "Mar 15–16", "Mar 16–17")
+drop_winter_labels <- c("Nov 17–18", "Dec 13–14", "Dec 14–15")
+
+# (optional) more reliable date-based drops if you want them
+drop_spring_dates <- as.Date("2019-02-23")
+drop_winter_dates <- as.Date("2019-11-18")
+
+rr_levels <- c("rr1","rr2","rr3","rr4")
+
+tz_local <- "America/Denver"
+options(tz = tz_local)
+
+# minutes since 14:00 start of panel (LOCAL only)
+mins_since_14 <- function(dt, plot_date) {
+  start <- as.POSIXct(paste(as.Date(plot_date), "14:00:00"), tz = tz_local)
+  dt_adj <- ifelse(dt < start, dt + days(1), dt)
+  as.numeric(difftime(dt_adj, start, units = "mins"))
+}
+
+make_range_label_plain <- function(d) {
+  d1 <- as.Date(d); d2 <- d1 + 1
+  m1 <- format(d1, "%b"); m2 <- format(d2, "%b")
+  day1 <- sub("^0","",format(d1,"%d")); day2 <- sub("^0","",format(d2,"%d"))
+  ifelse(m1 == m2,
+         paste0(m1, " ", day1, "\u2013", day2),
+         paste0(m1, " ", day1, "\u2013", m2, " ", day2))
+}
+
+range_labeller_stacked <- function(x) {
+  d1 <- as.Date(x); d2 <- d1 + 1
+  m1 <- format(d1, "%b"); m2 <- format(d2, "%b")
+  day1 <- sub("^0","",format(d1,"%d")); day2 <- sub("^0","",format(d2,"%d"))
+  ifelse(m1 == m2,
+         paste0(m1, "\n", day1, "\u2013", day2),
+         paste0(m1, "\n", day1, " \u2013 ", m2, " ", day2))
+}
+
+make_plot_date_14 <- function(dt) {
+  if_else(hour(dt) < 14, as.Date(dt) - 1L, as.Date(dt))
+}
+
+# Select input object
+if (exists("rr_bouts0")) {
+  rr_dat <- rr_bouts0
+} else if (exists("rr_all")) {
+  rr_dat <- rr_all
+} else if (all(c("rr1","rr2","rr3","rr4") %in% ls())) {
+  rr_dat <- bind_rows(rr1, rr2, rr3, rr4)
+} else {
+  stop("Need rr_bouts0 OR rr_all OR rr1..rr4 in the environment.")
+}
+
+# Coerce types (LOCAL only; do not convert timezones here)
+rr_dat <- rr_dat %>%
+  mutate(
+    date_time = if (is.character(date_time)) {
+      suppressWarnings(parse_date_time(
+        trimws(date_time),
+        orders = c("mdy HM","mdy HMS","ymd HM","ymd HMS","mdy IMp","ymd IMp","mdy I:Mp","ymd I:Mp"),
+        tz = tz_local
+      ))
+    } else {
+      as.POSIXct(date_time)  # already local from your pipeline
+    },
+    indivID = as.character(indivID)
+  ) %>%
+  filter(!is.na(date_time), !is.na(temp))
+
+# Ensure season exists (if missing, infer by bird ID)
+if (!("season" %in% names(rr_dat))) {
+  rr_dat <- rr_dat %>%
+    mutate(season = if_else(indivID %in% c("rr1","rr2"), "spring", "winter"))
+}
+
+# Roadrunner data (14:00→14:00 panels)
+plot_df <- rr_dat %>%
+  mutate(
+    plot_date = make_plot_date_14(date_time),
+    range_label_plain = make_range_label_plain(plot_date),
+    indivID = factor(indivID, levels = rr_levels),
+    x_14_min = mins_since_14(date_time, plot_date)
+  ) %>%
+  filter(
+    !(indivID %in% c("rr1","rr2") & range_label_plain %in% drop_spring_labels),
+    !(indivID %in% c("rr3","rr4") & range_label_plain %in% drop_winter_labels),
+    !(indivID %in% c("rr1","rr2") & plot_date %in% drop_spring_dates),
+    !(indivID %in% c("rr3","rr4") & plot_date %in% drop_winter_dates)
+  ) %>%
+  arrange(indivID, plot_date, date_time)
+
+# Optional threshold line if Tb_normo exists (kept; not bout rectangles)
+has_normo <- "Tb_normo" %in% names(plot_df)
+if (has_normo) plot_df <- plot_df %>% mutate(hypo_threshold = Tb_normo - 4.1)
+
+# Split spring/winter
+plot_df_spring <- plot_df %>% filter(indivID %in% c("rr1","rr2"))
+plot_df_winter <- plot_df %>% filter(indivID %in% c("rr3","rr4"))
+
+spring_dates <- sort(unique(plot_df_spring$plot_date))
+winter_dates <- sort(unique(plot_df_winter$plot_date))
+
+# Night background rectangles (grey)
+night_rect_spring <- expand.grid(
+  indivID = factor(c("rr1","rr2"), levels = rr_levels),
+  plot_date = spring_dates
+) %>% as_tibble() %>%
+  mutate(xmin = 240, xmax = 1020, ymin = -Inf, ymax = Inf)  # 18:00→07:00
+
+night_rect_winter <- expand.grid(
+  indivID = factor(c("rr3","rr4"), levels = rr_levels),
+  plot_date = winter_dates
+) %>% as_tibble() %>%
+  mutate(xmin = 180, xmax = 1020, ymin = -Inf, ymax = Inf)  # 17:00→07:00
+
+# X-axis (14:00 → 14:00)
+x_breaks <- c(0, 360, 720, 1080, 1440)
+x_labels <- c("14:00", "20:00", "02:00", "08:00", "14:00")
+
+# Panel A: spring (Tb only)
+p_spring_noTa <- ggplot() +
+  geom_rect(
+    data = night_rect_spring,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE, fill = "grey85", alpha = 0.6
+  ) +
+  geom_line(
+    data = plot_df_spring,
+    aes(x = x_14_min, y = temp, color = indivID),
+    linewidth = 0.5
+  ) +
+  { if (has_normo) geom_line(
+    data = plot_df_spring,
+    aes(x = x_14_min, y = hypo_threshold),
+    linetype = "dashed", linewidth = 0.5, color = "black"
+  ) } +
+  facet_grid(
+    indivID ~ plot_date, scales = "fixed",
+    labeller = labeller(plot_date = range_labeller_stacked)
+  ) +
+  scale_x_continuous(breaks = x_breaks, labels = x_labels, limits = c(0, 1440)) +
+  scale_color_manual(values = rr_colors) +
+  theme_classic() +
+  theme(
+    strip.background = element_blank(),
+    strip.text.x     = element_text(size = 9, lineheight = 0.9),
+    axis.text.x      = element_text(size = 7, angle = -45, hjust = 0),
+    panel.spacing.x  = unit(0.6, "lines"),
+    legend.position  = "none"
+  ) +
+  ggtitle("A") +
+  labs(x = "Time (local)", y = "Tb (°C)")
+
+print(p_spring_noTa)
+
+# Panel B: winter (Tb only)
+p_winter_noTa <- ggplot() +
+  geom_rect(
+    data = night_rect_winter,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE, fill = "grey85", alpha = 0.6
+  ) +
+  geom_line(
+    data = plot_df_winter,
+    aes(x = x_14_min, y = temp, color = indivID),
+    linewidth = 0.5
+  ) +
+  { if (has_normo) geom_line(
+    data = plot_df_winter,
+    aes(x = x_14_min, y = hypo_threshold),
+    linetype = "dashed", linewidth = 0.5, color = "black"
+  ) } +
+  facet_grid(
+    indivID ~ plot_date, scales = "fixed",
+    labeller = labeller(plot_date = range_labeller_stacked)
+  ) +
+  scale_x_continuous(breaks = x_breaks, labels = x_labels, limits = c(0, 1440)) +
+  scale_color_manual(values = rr_colors) +
+  theme_classic() +
+  theme(
+    strip.background = element_blank(),
+    strip.text.x     = element_text(size = 9, lineheight = 0.9),
+    axis.text.x      = element_text(size = 7, angle = -45, hjust = 0),
+    panel.spacing.x  = unit(0.6, "lines"),
+    legend.position  = "none"
+  ) +
+  ggtitle("B") +
+  labs(x = "Time (local)", y = "Tb (°C)")
+
+print(p_winter_noTa)
+
+# Stack + save
+p_stacked_noTa <- p_spring_noTa / p_winter_noTa
+print(p_stacked_noTa)
+
+ggsave(
+  p_stacked_noTa,
+  filename = "AllRoadrunners_TbTimeSeries_14to14_NO_AMBIENT_2025-12-23.pdf",
+  height = 8, width = 16, units = "in"
+)
+```
+
+
+# Zoom in to RR1 on Feb 24-25 to make sure what we see is the real pattern
+```{r}
+tz_used <- "America/Denver"
+
+# ---- Subset RR1 Feb 23–24 ----
+rr1_zoom <- rr1 %>%
+  mutate(date_time = force_tz(as.POSIXct(date_time), tzone = tz_used)) %>%
+  filter(
+    date_time >= as.POSIXct("2019-02-24 14:00", tz = tz_used),
+    date_time <= as.POSIXct("2019-02-25 14:00", tz = tz_used)
+  )
+
+# ---- Hourly x-axis breaks ----
+x_breaks <- seq(
+  from = floor_date(min(rr1_zoom$date_time), "hour"),
+  to   = ceiling_date(max(rr1_zoom$date_time), "hour"),
+  by   = "1 hour"
+)
+
+# ---- Plot ----
+ggplot(rr1_zoom, aes(x = date_time, y = temp)) +
+  geom_line(color = "#FF8300", linewidth = 0.6) +
+  geom_point(color = "#FF8300", size = 1) +
+  scale_x_datetime(
+    breaks = x_breaks,
+    date_labels = "%H:%M",
+    expand = c(0.01, 0.01)
+  ) +
+  theme_classic() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    axis.text   = element_text(size = 10),
+    axis.title  = element_text(size = 12)
+  ) +
+  labs(
+    x = "Local time",
+    y = "Body temperature (°C)",
+    title = "RR1 body temperature: Feb 24-25"
+  )
+
+# This is confirmation that we're fine: 
+# What’s actually happening
+# ibutton resolution is coarse (leading to what look like awkward 'jumps') and geom_line() connects these as straight segments 
+```
+
+
+
+# PAPER FIGURE 2: Now plot each RR's data but stack spring birds and winter birds, still plotting ambient below. 
+This plot gets read out and has aesthetics tweaked in Illustrator to make Figure 2
+```{r}
+# Stack spring and winter; each season has birds row (2 RRs overlaid) + ambient row
+# 14:00 to 14:00 panels; night shading only; NO UTC anywhere
+
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(patchwork)
+library(tibble)
+
+rr_colors <- c(
+  "rr1" = "#FF8300",
+  "rr2" = "olivedrab3",
+  "rr3" = "slateblue3",
+  "rr4" = "darkturquoise"
+)
+
+drop_spring_labels <- c("Feb 22–23", "Mar 15–16", "Mar 16–17")
+drop_winter_labels <- c("Nov 17–18", "Dec 13–14", "Dec 14–15")
+
+drop_spring_dates <- as.Date(c("2019-02-23"))  # drops Feb 23–24
+drop_winter_dates <- as.Date(c("2019-11-18"))  # drops Nov 18–19
+
+rr_levels <- c("rr1","rr2","rr3","rr4")
+
+tz_used <- if (exists("tz_used")) tz_used else "America/Denver"
+options(tz = tz_used)
+
+`%||%` <- function(a,b) if (!is.null(a)) a else b
+
+coerce_dt_local <- function(x, tz = tz_used) {
+  if (inherits(x, "POSIXct")) {
+    # keep the instant; ensure local-time interpretation downstream
+    attr(x, "tzone") <- tz
+    return(x)
+  }
+  if (is.character(x)) {
+    return(suppressWarnings(parse_date_time(
+      x,
+      orders = c("mdy HM","mdy HMS","ymd HM","ymd HMS"),
+      tz = tz
+    )))
+  }
+  as.POSIXct(x, tz = tz)
+}
+
+mins_since_14 <- function(dt, plot_date, tz = tz_used) {
+  dt_local <- with_tz(dt, tz)
+  start <- as.POSIXct(paste0(as.Date(plot_date), " 14:00:00"), tz = tz)
+
+  dt_adj <- dt_local
+  idx <- dt_local < start
+  if (any(idx, na.rm = TRUE)) dt_adj[idx] <- dt_local[idx] + days(1)
+
+  as.numeric(difftime(dt_adj, start, units = "mins"))
+}
+
+make_range_label_plain <- function(d) {
+  d1 <- as.Date(d); d2 <- d1 + 1
+  m1 <- format(d1, "%b"); m2 <- format(d2, "%b")
+  day1 <- sub("^0","",format(d1,"%d")); day2 <- sub("^0","",format(d2,"%d"))
+  ifelse(m1 == m2,
+         paste0(m1, " ", day1, "\u2013", day2),
+         paste0(m1, " ", day1, "\u2013", m2, " ", day2))
+}
+
+range_labeller_stacked <- function(x) {
+  d1 <- as.Date(x); d2 <- d1 + 1
+  m1 <- format(d1, "%b"); m2 <- format(d2, "%b")
+  day1 <- sub("^0","",format(d1,"%d")); day2 <- sub("^0","",format(d2,"%d"))
+  ifelse(m1 == m2,
+         paste0(m1, "\n", day1, "\u2013", day2),
+         paste0(m1, "\n", day1, " \u2013 ", m2, " ", day2))
+}
+
+make_plot_date_14 <- function(dt, tz = tz_used) {
+  dt_local <- with_tz(dt, tz)
+  if_else(hour(dt_local) < 14, as.Date(dt_local) - 1L, as.Date(dt_local))
+}
+
+pick_df <- function(name) {
+  if (!exists(name, inherits = TRUE)) return(NULL)
+  obj <- get(name, inherits = TRUE)
+  if (is.data.frame(obj) || tibble::is_tibble(obj)) return(obj)
+  return(obj)
+}
+
+rr_candidates <- c("rr_bouts0", "rr_all", "df")
+rr_list <- lapply(rr_candidates, pick_df)
+names(rr_list) <- rr_candidates
+rr_choice <- names(rr_list)[sapply(rr_list, function(x) is.data.frame(x) || tibble::is_tibble(x))][1]
+
+if (is.na(rr_choice) || length(rr_choice) == 0) {
+  if (all(c("rr1","rr2","rr3","rr4") %in% ls())) {
+    rr_dat <- bind_rows(get("rr1"), get("rr2"), get("rr3"), get("rr4"))
+  } else {
+    stop("No usable roadrunner data frame found.")
+  }
+} else {
+  rr_dat <- rr_list[[rr_choice]]
+}
+
+if (!exists("ambient")) stop("ambient not found in environment.")
+ambient_obj <- get("ambient")
+if (!(is.data.frame(ambient_obj) || tibble::is_tibble(ambient_obj))) {
+  stop(paste0(
+    "ambient exists but is class: ", paste(class(ambient_obj), collapse=", "),
+    ". Rename the object masking your ambient data frame."
+  ))
+}
+ambient <- ambient_obj
+
+rr_dat <- rr_dat %>%
+  mutate(
+    date_time = coerce_dt_local(date_time, tz_used),
+    indivID   = as.character(indivID),
+    temp      = as.numeric(temp)
+  ) %>%
+  filter(!is.na(date_time), !is.na(temp))
+
+ambient <- ambient %>%
+  mutate(
+    date_time = coerce_dt_local(date_time, tz_used),
+    temp      = as.numeric(temp)
+  ) %>%
+  filter(!is.na(date_time), !is.na(temp))
+
+plot_df <- rr_dat %>%
+  mutate(
+    plot_date = make_plot_date_14(date_time, tz_used),
+    range_label_plain = make_range_label_plain(plot_date),
+    indivID = factor(indivID, levels = rr_levels),
+    x_14_min = mins_since_14(date_time, plot_date, tz_used)
+  ) %>%
+  filter(
+    !(indivID %in% c("rr1","rr2") & range_label_plain %in% drop_spring_labels),
+    !(indivID %in% c("rr3","rr4") & range_label_plain %in% drop_winter_labels),
+    !(indivID %in% c("rr1","rr2") & plot_date %in% drop_spring_dates),
+    !(indivID %in% c("rr3","rr4") & plot_date %in% drop_winter_dates)
+  ) %>%
+  arrange(indivID, plot_date, date_time)
+
+ambient_df_all <- ambient %>%
+  mutate(
+    plot_date = make_plot_date_14(date_time, tz_used),
+    x_14_min  = mins_since_14(date_time, plot_date, tz_used)
+  ) %>%
+  arrange(plot_date, date_time)
+
+plot_df_spring <- plot_df %>% filter(indivID %in% c("rr1","rr2"))
+plot_df_winter <- plot_df %>% filter(indivID %in% c("rr3","rr4"))
+
+spring_dates <- sort(unique(plot_df_spring$plot_date))
+winter_dates <- sort(unique(plot_df_winter$plot_date))
+
+ambient_spring <- ambient_df_all %>% filter(plot_date %in% spring_dates)
+ambient_winter <- ambient_df_all %>% filter(plot_date %in% winter_dates)
+
+night_rect_spring <- tibble(plot_date = spring_dates, xmin = 240, xmax = 1020, ymin = -Inf, ymax = Inf)
+night_rect_winter <- tibble(plot_date = winter_dates, xmin = 180, xmax = 1020, ymin = -Inf, ymax = Inf)
+
+x_breaks <- c(0, 360, 720, 1080, 1440)
+x_labels <- c("14:00", "20:00", "02:00", "08:00", "14:00")
+
+theme_y_center <- theme(
+  axis.title.y = element_text(angle = 90, vjust = 0.5)
+)
+
+spring_bird_ylim <- c(32, NA)
+gap_below_birds <- 1.5
+
+p_spring_birds <- ggplot() +
+  geom_rect(
+    data = night_rect_spring,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE, fill = "grey85", alpha = 0.6
+  ) +
+  geom_line(
+    data = plot_df_spring,
+    aes(x = x_14_min, y = temp, color = indivID),
+    linewidth = 0.5
+  ) +
+  facet_grid(. ~ plot_date, scales = "fixed",
+             labeller = labeller(plot_date = range_labeller_stacked)) +
+  scale_x_continuous(breaks = x_breaks, labels = x_labels, limits = c(0, 1440)) +
+  scale_color_manual(values = rr_colors) +
+  coord_cartesian(ylim = spring_bird_ylim) +
+  theme_classic() + theme_y_center +
+  theme(
+    strip.background = element_blank(),
+    strip.text.x     = element_text(size = 9, lineheight = 0.9),
+    axis.title.x     = element_blank(),
+    axis.text.x      = element_blank(),
+    axis.ticks.x     = element_blank(),
+    axis.line.x      = element_blank(),
+    panel.spacing.x  = unit(0.6, "lines"),
+    legend.position  = "none",
+    plot.margin      = margin(4, 6, gap_below_birds, 6)
+  ) +
+  labs(x = NULL, y = "Temperature (°C)")
+
+p_spring_ambient <- ggplot() +
+  geom_rect(
+    data = night_rect_spring,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE, fill = "grey85", alpha = 0.6
+  ) +
+  geom_line(
+    data = ambient_spring,
+    aes(x = x_14_min, y = temp),
+    color = "black", linewidth = 0.35
+  ) +
+  facet_grid(. ~ plot_date, scales = "fixed",
+             labeller = labeller(plot_date = range_labeller_stacked)) +
+  scale_x_continuous(breaks = x_breaks, labels = x_labels, limits = c(0, 1440)) +
+  theme_classic() + theme_y_center +
+  theme(
+    strip.background = element_blank(),
+    strip.text.x     = element_blank(),
+    axis.text.x      = element_text(size = 7, angle = -45, hjust = 0),
+    panel.spacing.x  = unit(0.6, "lines"),
+    plot.margin      = margin(gap_below_birds, 6, 2, 6)
+  ) +
+  labs(x = NULL, y = NULL)
+
+p_winter_birds <- ggplot() +
+  geom_rect(
+    data = night_rect_winter,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE, fill = "grey85", alpha = 0.6
+  ) +
+  geom_line(
+    data = plot_df_winter,
+    aes(x = x_14_min, y = temp, color = indivID),
+    linewidth = 0.5
+  ) +
+  facet_grid(. ~ plot_date, scales = "fixed",
+             labeller = labeller(plot_date = range_labeller_stacked)) +
+  scale_x_continuous(breaks = x_breaks, labels = x_labels, limits = c(0, 1440)) +
+  scale_color_manual(values = rr_colors) +
+  theme_classic() + theme_y_center +
+  theme(
+    strip.background = element_blank(),
+    strip.text.x     = element_text(size = 9, lineheight = 0.9),
+    axis.title.x     = element_blank(),
+    axis.text.x      = element_blank(),
+    axis.ticks.x     = element_blank(),
+    axis.line.x      = element_blank(),
+    panel.spacing.x  = unit(0.6, "lines"),
+    legend.position  = "none",
+    plot.margin      = margin(2, 6, gap_below_birds, 6)
+  ) +
+  labs(x = NULL, y = "Temperature (°C)")
+
+p_winter_ambient <- ggplot() +
+  geom_rect(
+    data = night_rect_winter,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE, fill = "grey85", alpha = 0.6
+  ) +
+  geom_line(
+    data = ambient_winter,
+    aes(x = x_14_min, y = temp),
+    color = "black", linewidth = 0.35
+  ) +
+  facet_grid(. ~ plot_date, scales = "fixed",
+             labeller = labeller(plot_date = range_labeller_stacked)) +
+  scale_x_continuous(breaks = x_breaks, labels = x_labels, limits = c(0, 1440)) +
+  theme_classic() + theme_y_center +
+  theme(
+    strip.background = element_blank(),
+    strip.text.x     = element_blank(),
+    axis.text.x      = element_text(size = 7, angle = -45, hjust = 0),
+    panel.spacing.x  = unit(0.6, "lines"),
+    plot.margin      = margin(gap_below_birds, 6, 4, 6)
+  ) +
+  labs(x = "Time", y = NULL)
+
+p_stacked <- wrap_plots(
+  p_spring_birds, p_spring_ambient,
+  p_winter_birds, p_winter_ambient,
+  ncol = 1,
+  heights = c(1, 1, 1, 1)
+)
+
+print(p_stacked)
+# ggsave(p_stacked, filename = "AllRoadrunners_TbTimeSeries_14to14_SpringWinter_OVERLAYBIRDS_EQUALHEIGHTS_WRAP_2025-12-30.pdf", height = 10, width = 16, units = "in")
+```
+
+
+
+# Estimate normothermy for each individual NM roadrunner
+Because sunset and sunrise times differ between winter and spring, we need to account for different daylight hours.
+We know that birds may not fully rewarm until the afternoon and that, in one instance, RR3 (on 11/20) didn't fully rewarm until 1:31pm. Birds may also cool well before sunset. Let's estimate normothermy within a narrow range each afternoon: from 2pm-4pm.
+```{r}
+tz_used <- if (exists("tz_used")) tz_used else "America/Denver"
+options(tz = tz_used)
+
+coerce_dt_local <- function(x, tz = tz_used) {
+  if (inherits(x, "POSIXct")) {
+    attr(x, "tzone") <- tz
+    return(x)
+  }
+  if (is.character(x)) {
+    return(suppressWarnings(parse_date_time(
+      x,
+      orders = c("mdy HM","mdy HMS","ymd HM","ymd HMS"),
+      tz = tz
+    )))
+  }
+  as.POSIXct(x, tz = tz)
+}
+
+# Define normothermy windows (LOCAL HOURS)
+normo_windows <- tibble::tribble(
+  ~indivID, ~start_hour, ~end_hour,
+  "rr1",     14,           16,
+  "rr2",     14,           16,
+  "rr3",     14,           16,
+  "rr4",     14,           16
+)
+
+# Join normothermy windows and compute LOCAL hour
+rr_all2 <- rr_all %>%
+  mutate(
+    date_time = coerce_dt_local(date_time, tz_used),
+    hour_local = hour(with_tz(date_time, tz_used))
+  ) %>%
+  left_join(normo_windows, by = "indivID")
+
+# Identify normothermy windows (LOCAL time only)
+rr_all2 <- rr_all2 %>%
+  mutate(
+    daytime = hour_local >= start_hour & hour_local <= end_hour
+  )
+
+# Estimate per-bird normothermy
+normo <- rr_all2 %>%
+  filter(daytime) %>%
+  group_by(indivID) %>%
+  summarise(
+    normothermy_mean   = mean(temp, na.rm = TRUE),
+    normothermy_median = median(temp, na.rm = TRUE),
+    normothermy_sd     = sd(temp, na.rm = TRUE),
+    n_daytime_points   = n(),
+    start_hour = first(start_hour),
+    end_hour   = first(end_hour),
+    .groups = "drop"
+  )
+normo
+
+# Grand mean normothermy
+mean(normo$normothermy_mean) |> round(1)
+# Grand mean is 40.7
+
+# Visualize normothermy windows (LOCAL timestamps)
+ggplot(rr_all2, aes(x = with_tz(date_time, tz_used), y = temp, color = daytime)) +
+  geom_point(alpha = 0.4) +
+  facet_wrap(~ indivID, scales = "free_x") +
+  theme_classic() +
+  labs(
+    title = "Normothermy Windows by Individual",
+    y = "Tb (°C)",
+    x = "Local time"
+  )
+
+# Add season labels
+season_lookup <- tibble::tribble(
+  ~indivID, ~season,
+  "rr1", "spring",
+  "rr2", "spring",
+  "rr3", "winter",
+  "rr4", "winter"
+)
+
+normo2 <- normo %>%
+  left_join(season_lookup, by = "indivID")
+
+# Seasonal summaries
+normo_by_season <- normo2 %>%
+  group_by(season) %>%
+  summarise(
+    normo_mean   = mean(normothermy_mean, na.rm = TRUE),
+    normo_median = mean(normothermy_median, na.rm = TRUE),
+    normo_sd     = mean(normothermy_sd, na.rm = TRUE),
+    .groups = "drop"
+  )
+normo_by_season
+
+# Write outputs
+write.csv(normo, "Estimated_NormothermyPerRoadrunner_2025-12-29.csv", row.names = FALSE)
+write.csv(normo_by_season, "Estimated_NormothermyBySeason_2025-12-29.csv", row.names = FALSE)
+```
+
+
+
+# Now estimate nights that birds entered facultative hypothermia
+We define facultative hypothermia as a drop in Tb of at least 4.1C (or more), as defined by Vehrencamp 1982.
+Nights (14:00 to 13:59) where birds ENTER facultative hypothermia
+Definition: Tb <= (normothermy_mean - 4.1)
+```{r}
+hypo_drop_C <- 4.1
+tz_used <- if (exists("tz_used")) tz_used else "America/Denver"
+options(tz = tz_used)
+
+target_nights <- tibble(
+  indivID = c("rr1","rr2","rr3","rr4"),
+  target  = c(19L, 19L, 24L, 18L)
+)
+
+drop_spring_dates   <- as.Date("2019-02-23")  # Feb 23–24
+drop_winter_dates   <- as.Date("2019-11-18")  # Nov 18–19
+rr4_drop_plot_date  <- as.Date("2019-11-24")  # Nov 24–25 partial/day-only
+
+coerce_dt_local <- function(x, tz = tz_used) {
+  if (inherits(x, "POSIXct")) {
+    # Keep the instant; ensure downstream ops interpret it in tz_used
+    attr(x, "tzone") <- tz
+    return(x)
+  }
+  if (is.character(x)) {
+    return(suppressWarnings(parse_date_time(
+      x,
+      orders = c("mdy HM","mdy HMS","ymd HM","ymd HMS"),
+      tz = tz
+    )))
+  }
+  as.POSIXct(x, tz = tz)
+}
+
+make_plot_date_14 <- function(dt, tz = tz_used) {
+  dt_local <- with_tz(dt, tz)
+  if_else(hour(dt_local) < 14L, as.Date(dt_local) - 1L, as.Date(dt_local))
+}
+
+safe_show <- function(df, title = NULL, n = Inf) {
+  if (!is.null(title)) cat("\n", title, "\n", sep = "")
+  df2 <- as.data.frame(df)
+  if (is.finite(n)) df2 <- utils::head(df2, n)
+  txt <- capture.output(utils::write.table(df2, row.names = FALSE, sep = "\t", quote = FALSE))
+  writeLines(txt)
+  invisible(df)
+}
+
+if (exists("rr_all2")) {
+  dat <- rr_all2
+} else if (exists("rr_all")) {
+  dat <- rr_all
+} else {
+  stop("Can't find rr_all2 or rr_all in the environment.")
+}
+if (!exists("normo")) stop("Can't find `normo` (per-bird normothermy summary).")
+
+need_dat  <- c("indivID","date_time","temp")
+need_norm <- c("indivID","normothermy_mean")
+if (any(!need_dat %in% names(dat))) {
+  stop(paste("Missing from dat:", paste(setdiff(need_dat, names(dat)), collapse=", ")))
+}
+if (any(!need_norm %in% names(normo))) {
+  stop(paste("Missing from normo:", paste(setdiff(need_norm, names(normo)), collapse=", ")))
+}
+
+if (!("season" %in% names(dat))) {
+  dat <- dat %>% mutate(season = if_else(indivID %in% c("rr1","rr2"), "spring", "winter"))
+}
+
+dat2 <- dat %>%
+  mutate(
+    date_time = coerce_dt_local(date_time, tz_used),
+    indivID   = as.character(indivID),
+    season    = as.character(season),
+    temp      = as.numeric(temp)
+  ) %>%
+  left_join(normo %>% select(indivID, normothermy_mean), by = "indivID") %>%
+  mutate(
+    plot_date = make_plot_date_14(date_time, tz_used),
+    thr_hypo  = normothermy_mean - hypo_drop_C,
+    in_hypo   = !is.na(temp) & !is.na(thr_hypo) & (temp <= thr_hypo)
+  ) %>%
+  filter(!is.na(plot_date))
+
+night_pool <- dat2 %>%
+  distinct(indivID, season, plot_date) %>%
+  filter(
+    !(indivID %in% c("rr1","rr2") & plot_date %in% drop_spring_dates),
+    !(indivID %in% c("rr3","rr4") & plot_date %in% drop_winter_dates),
+    !(indivID == "rr4" & plot_date == rr4_drop_plot_date)
+  ) %>%
+  left_join(target_nights, by = "indivID") %>%
+  arrange(indivID, plot_date)
+
+trim_dates_vec <- function(dates, target) {
+  dates <- sort(unique(dates))
+  n <- length(dates)
+  if (n < target) stop(paste0("Only ", n, " candidate nights but target is ", target, "."))
+  drop_n <- n - target
+  drop_start <- ceiling(drop_n / 2)
+  drop_end   <- floor(drop_n / 2)
+  dates[(drop_start + 1):(n - drop_end)]
+}
+
+night_split <- night_pool %>% group_by(indivID) %>% group_split()
+
+night_list <- bind_rows(lapply(night_split, function(x) {
+  bird   <- unique(x$indivID)
+  season <- unique(x$season)
+  target <- unique(x$target)
+  keep_dates <- trim_dates_vec(x$plot_date, target)
+  tibble(indivID = bird, season = season, plot_date = keep_dates)
+}))
+
+counts_check <- night_list %>%
+  count(indivID, name = "total_nights") %>%
+  left_join(target_nights, by = "indivID") %>%
+  mutate(ok = total_nights == target) %>%
+  arrange(indivID)
+
+safe_show(counts_check, "Counts check (must match targets):")
+
+dropped_dates <- night_pool %>%
+  select(indivID, season, plot_date) %>%
+  anti_join(night_list, by = c("indivID","season","plot_date")) %>%
+  arrange(indivID, plot_date)
+
+safe_show(dropped_dates, "Dropped plot_dates (explicit drops + edge trimming):", n = Inf)
+
+dat2_kept <- dat2 %>%
+  inner_join(night_list, by = c("indivID","season","plot_date"))
+
+night_flags <- dat2_kept %>%
+  group_by(indivID, season, plot_date) %>%
+  summarise(enters_hypo = any(in_hypo, na.rm = TRUE), .groups = "drop")
+
+per_bird_hypo_nights <- night_flags %>%
+  group_by(indivID, season) %>%
+  summarise(
+    total_nights      = n_distinct(plot_date),
+    nights_enter_hypo = sum(enters_hypo, na.rm = TRUE),
+    prop_nights_hypo  = nights_enter_hypo / total_nights,
+    .groups = "drop"
+  ) %>%
+  arrange(season, indivID)
+per_bird_hypo_nights
+
+per_season_hypo_nights <- per_bird_hypo_nights %>%
+  group_by(season) %>%
+  summarise(
+    birds                   = n_distinct(indivID),
+    total_nights_sum        = sum(total_nights),
+    nights_enter_hypo_sum   = sum(nights_enter_hypo),
+    prop_nights_hypo_pooled = nights_enter_hypo_sum / total_nights_sum,
+    prop_nights_hypo_mean   = mean(prop_nights_hypo),
+    .groups = "drop"
+  )
+per_season_hypo_nights
+
+write.csv(per_bird_hypo_nights, "HypothermiaNights_PerBird_2025-12-30.csv", row.names = FALSE)
+write.csv(per_season_hypo_nights, "HypothermiaNights_BySeason_2025-12-30.csv", row.names = FALSE)
+```
+
+ 
+ 
+# Identify the times that birds enter and exit hypothermia, as well as bout number and duration
+```{r}
+tz_used <- "America/Denver"
+options(tz = tz_used)
+
+coerce_dt_local <- function(x, tz = tz_used) {
+  if (inherits(x, "POSIXct")) {
+    attr(x, "tzone") <- tz
+    return(x)
+  }
+  if (is.character(x)) {
+    return(suppressWarnings(parse_date_time(
+      x,
+      orders = c("mdy HM","mdy HMS","ymd HM","ymd HMS"),
+      tz = tz
+    )))
+  }
+  as.POSIXct(x, tz = tz)
+}
+
+if (!exists("rr_all2_fixed")) {
+  stopifnot(exists("rr_all2"))
+  stopifnot(all(c("indivID","temp") %in% names(rr_all2)))
+  stopifnot(any(c("date_time") %in% names(rr_all2)))
+
+  rr_all2_fixed <- rr_all2 %>%
+    mutate(
+      indivID  = as.character(indivID),
+      temp     = as.numeric(temp),
+      date_time = coerce_dt_local(date_time, tz_used)
+    ) %>%
+    filter(!is.na(date_time))
+}
+
+# Assertions
+stopifnot(exists("rr_all2_fixed"))
+stopifnot(exists("normo"))
+stopifnot(all(c("indivID","date_time","temp") %in% names(rr_all2_fixed)))
+stopifnot(all(c("indivID","normothermy_mean") %in% names(normo)))
+
+# LOCAL panel date helper (14:00→13:59; LOCAL only) 
+panel_date_14 <- function(dt, tz_local) {
+  dt_local <- with_tz(dt, tz_local)
+  d <- as.Date(dt_local, tz = tz_local)
+  if_else(hour(dt_local) < 14L, d - 1L, d)
+}
+
+# Thresholds
+thr_df <- normo %>%
+  transmute(
+    indivID  = as.character(indivID),
+    Tb_normo = as.numeric(normothermy_mean),
+    thr      = Tb_normo - 4.1
+  )
+
+# EXCLUDE INCOMPLETE PANEL
+# RR3/RR4: drop panel_date == 2019-12-13 (Dec 13–14 window; missing Dec 14+)
+# RR1: drop panel_date == 2019-03-14 (Mar 14–15 window; partial logger)
+exclude_panels <- tibble::tibble(
+  indivID    = c("rr3","rr4","rr1"),
+  panel_date = as.Date(c("2019-12-13","2019-12-13","2019-03-14"))
+)
+
+# Build panels and below_thr
+rr_panel <- rr_all2_fixed %>%
+  mutate(
+    indivID = as.character(indivID),
+    temp    = as.numeric(temp),
+    date_time = coerce_dt_local(date_time, tz_used)
+  ) %>%
+  left_join(thr_df, by = "indivID") %>%
+  mutate(
+    season = case_when(
+      indivID %in% c("rr1","rr2") ~ "spring",
+      indivID %in% c("rr3","rr4") ~ "winter",
+      TRUE ~ NA_character_
+    ),
+    panel_date  = panel_date_14(date_time, tz_used),
+    panel_start = as.POSIXct(paste0(panel_date, " 14:00:00"), tz = tz_used),
+    panel_end   = as.POSIXct(paste0(panel_date + 1L, " 14:00:00"), tz = tz_used),
+    in_panel    = date_time >= panel_start & date_time < panel_end,
+    below_thr   = !is.na(temp) & !is.na(thr) & temp <= thr
+  ) %>%
+  filter(in_panel) %>%
+  anti_join(exclude_panels, by = c("indivID","panel_date")) %>%
+  arrange(indivID, panel_date, date_time) %>%
+  group_by(indivID, season, panel_date) %>%
+  mutate(next_time = lead(date_time)) %>%
+  ungroup()
+
+# typical sampling interval (should be 5)
+typical_dt_min <- rr_panel %>%
+  mutate(dt = as.numeric(difftime(next_time, date_time, units = "mins"))) %>%
+  filter(is.finite(dt), dt > 0) %>%
+  summarise(med = median(dt), .groups = "drop") %>%
+  pull(med)
+if (!is.finite(typical_dt_min) || typical_dt_min <= 0) typical_dt_min <- 5
+
+# Identify entries/exits (DISCRETE crossings at exact sample timestamps)
+events <- rr_panel %>%
+  group_by(indivID, season, panel_date) %>%
+  mutate(
+    prev_below = lag(below_thr, default = FALSE),
+    is_entry   = !prev_below & below_thr,
+    is_exit    = prev_below & !below_thr
+  ) %>%
+  ungroup()
+
+# Build bouts by pairing each entry with the next exit after it
+entry_tbl <- events %>%
+  filter(is_entry) %>%
+  transmute(indivID, season, panel_date, entry_time = date_time) %>%
+  group_by(indivID, season, panel_date) %>%
+  mutate(entry_idx = row_number()) %>%
+  ungroup()
+
+exit_tbl <- events %>%
+  filter(is_exit) %>%
+  transmute(indivID, season, panel_date, exit_time = date_time) %>%
+  group_by(indivID, season, panel_date) %>%
+  mutate(exit_idx = row_number()) %>%
+  ungroup()
+
+bout_summary <- entry_tbl %>%
+  left_join(exit_tbl, by = c("indivID","season","panel_date", "entry_idx" = "exit_idx")) %>%
+  left_join(
+    events %>% distinct(indivID, season, panel_date, panel_end),
+    by = c("indivID","season","panel_date")
+  ) %>%
+  mutate(
+    exit_censored = is.na(exit_time),
+    exit_time_use = if_else(exit_censored, panel_end, exit_time),
+    duration_min = as.numeric(difftime(exit_time_use, entry_time, units = "mins")),
+    duration_min = if_else(!is.finite(duration_min) | duration_min <= 0, typical_dt_min, duration_min),
+    duration_hr  = duration_min / 60,
+    entry_clock  = format(with_tz(entry_time, tz_used), "%H:%M"),
+    exit_clock   = if_else(exit_censored, NA_character_, format(with_tz(exit_time, tz_used), "%H:%M"))
+  ) %>%
+  group_by(indivID, season, panel_date) %>%
+  mutate(bout_id = row_number()) %>%
+  ungroup() %>%
+  select(indivID, season, panel_date, bout_id,
+         entry_time, entry_clock, exit_time, exit_clock,
+         duration_min, duration_hr, exit_censored)
+bout_summary
+
+# Per-night totals (never allow -Inf) 
+night_summary <- bout_summary %>%
+  group_by(indivID, season, panel_date) %>%
+  summarise(
+    n_bouts = n(),
+    first_entry = if (all(is.na(entry_time))) as.POSIXct(NA, tz = tz_used) else min(entry_time, na.rm = TRUE),
+    last_exit   = if (all(is.na(exit_time)))  as.POSIXct(NA, tz = tz_used) else max(exit_time,  na.rm = TRUE),
+    total_hypo_min = sum(duration_min, na.rm = TRUE),
+    total_hypo_hr  = total_hypo_min / 60,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    first_entry_clock = if_else(is.na(first_entry), NA_character_, format(with_tz(first_entry, tz_used), "%H:%M")),
+    last_exit_clock   = if_else(is.na(last_exit),   NA_character_, format(with_tz(last_exit,   tz_used), "%H:%M"))
+  )
+night_summary
+write.csv(night_summary, "Hypothermia_NightSummary_2025-12-30.csv", row.names = FALSE)
+
+
+# Bird-level summaries (BIRD = replicate)
+bird_summary <- night_summary %>%
+  group_by(season, indivID) %>%
+  summarise(
+    n_panels = n(),
+    mean_bouts_per_night   = mean(n_bouts, na.rm = TRUE),
+    median_bouts_per_night = median(n_bouts, na.rm = TRUE),
+    mean_total_min = mean(total_hypo_min, na.rm = TRUE),
+    sd_total_min   = sd(total_hypo_min, na.rm = TRUE),
+    mean_total_hr  = mean_total_min / 60,
+    .groups = "drop"
+  ) %>%
+  arrange(season, indivID)
+bird_summary
+
+# Season summary (BIRD = replicate)
+season_summary <- bird_summary %>%
+  group_by(season) %>%
+  summarise(
+    n_birds = n(),
+    mean_bouts_per_night_season = mean(mean_bouts_per_night, na.rm = TRUE),
+    sd_bouts_per_night          = stats::sd(mean_bouts_per_night, na.rm = TRUE),
+    mean_hypo_min = mean(mean_total_min, na.rm = TRUE),
+    sd_hypo_min   = stats::sd(mean_total_min, na.rm = TRUE),
+    mean_hypo_hr  = mean_hypo_min / 60,
+    .groups = "drop"
+  ) %>%
+  arrange(season)
+season_summary
+
+
+# Ok, now extend this. We want to find the mean and range of time that birds spend in hypothermia *during nights they entered hypothermia*
+# So this jumps off of bout_summary
+
+# ============================================================
+# Hypothermia duration ONLY on nights birds entered hypothermia
+# Starting from bout_summary
+
+library(dplyr)
+
+# Sum all hypothermia bouts within each bird-night
+#    Because bout_summary contains only actual hypothermia bouts,
+#    every night represented here is a hypothermic night.
+night_summary_hypo <- bout_summary %>%
+  group_by(indivID, season, panel_date) %>%
+  summarise(n_bouts = n(),
+    total_hypo_min = sum(duration_min, na.rm = TRUE),
+    total_hypo_hr  = total_hypo_min / 60,
+    .groups = "drop")
+
+night_summary_hypo
+
+
+# 2. Calculate mean nightly hypothermia duration for EACH BIRD
+#    Bird is the biological replicate.
+bird_hypo_duration <- night_summary_hypo %>%
+  group_by(season, indivID) %>%
+  summarise(
+    n_hypo_nights = n(),
+    mean_hypo_min = mean(total_hypo_min, na.rm = TRUE),
+    mean_hypo_hr  = mean(total_hypo_hr, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+bird_hypo_duration
+
+
+# Seasonal mean:
+#    average the bird-level means so BIRD remains the replicate
+season_hypo_mean <- bird_hypo_duration %>%
+  group_by(season) %>%
+  summarise(
+    n_birds = n(),
+    mean_hypo_min = mean(mean_hypo_min, na.rm = TRUE),
+    mean_hypo_hr  = mean(mean_hypo_hr, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+season_hypo_mean
+
+
+# Observed range across HYPOTHERMIC NIGHTS
+# i.e., shortest and longest total nightly hypothermia duration
+season_hypo_range <- night_summary_hypo %>%
+  group_by(season) %>%
+  summarise(
+    n_hypo_nights = n(),
+    min_hypo_min = min(total_hypo_min, na.rm = TRUE),
+    max_hypo_min = max(total_hypo_min, na.rm = TRUE),
+    min_hypo_hr  = min(total_hypo_hr, na.rm = TRUE),
+    max_hypo_hr  = max(total_hypo_hr, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+season_hypo_range
+
+# Combine mean + observed range into one table
+hypo_duration_summary <- season_hypo_mean %>%
+  left_join(season_hypo_range, by = "season") %>%
+  select(
+    season,
+    n_birds,
+    n_hypo_nights,
+    mean_hypo_min,
+    mean_hypo_hr,
+    min_hypo_min,
+    max_hypo_min,
+    min_hypo_hr,
+    max_hypo_hr
+  )
+
+hypo_duration_summary
+```
+
+
+# PLOT INDIVIDUAL BOUT: Check to make sure individual night results line up with what we see above
+Single night plot. Adjust start_local and end_local to plot desired nights.
+```{r}
+# Time window: Mar 3, 14:00 → Mar 4, 14:00 (local)
+start_local <- as.POSIXct("2019-03-02 14:00:00", tz = tz_used)
+end_local   <- as.POSIXct("2019-03-03 14:00:00", tz = tz_used)
+
+birds <- c("rr1", "rr2")
+
+# Colors
+bird_cols <- c(rr1 = "#FF8300", rr2 = "olivedrab3")
+
+# Hypothermia thresholds
+thr_df <- normo %>%
+  transmute(
+    indivID = as.character(indivID),
+    Tb_normo = as.numeric(normothermy_mean),
+    thr = Tb_normo - 4.1
+  ) %>%
+  filter(indivID %in% birds)
+
+# Data slice
+dat_night <- rr_all2_fixed %>%
+  filter(
+    indivID %in% birds,
+    date_time >= start_local,
+    date_time <= end_local
+  ) %>%
+  mutate(indivID = factor(indivID, levels = birds)) %>%
+  left_join(thr_df, by = "indivID")
+
+# Plot
+ggplot(dat_night, aes(x = date_time, y = temp, color = indivID)) +
+  geom_line(linewidth = 0.9, na.rm = TRUE) +   # body temperature time series
+  # hypothermia thresholds (per bird)
+  geom_hline(data = thr_df, aes(yintercept = thr, color = indivID), linetype = "dashed", linewidth = 0.9, alpha = 0.9) +
+  scale_color_manual(values = bird_cols) +
+  scale_x_datetime(limits = c(start_local, end_local), date_breaks = "2 hours", date_labels = "%H:%M", timezone = tz_used, expand = c(0, 0)) +
+  labs(
+    title = "RR1 & RR2 body temperature — March 2–3",
+    subtitle = "14:00 → 14:00 (local time); dashed lines = hypothermia threshold (Tb − 4.1°C)",
+    x = "Local time",
+    y = "Body temperature (°C)",
+    color = NULL) +
+  theme_classic(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    axis.line = element_line(linewidth = 0.8),
+    axis.ticks = element_line(linewidth = 0.8),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "top",
+    plot.title = element_text(face = "bold"),
+    plot.subtitle = element_text(size = 11))
+```
+
+
+# Plot to visualize hypothermia bout results
+```{r}
+# consistent colors (use whatever hexes you’ve been using)
+season_cols <- c(spring = "goldenrod1", winter = "lightblue")  # swap if you want
+bird_cols   <- c(rr1 = "#FF8300", rr2 = "olivedrab3", rr3 = "slateblue3", rr4 = "darkturquoise")
+
+# old winter color: "#1FABEC
+
+# Bouts per night: winter vs spring
+# boxes show distribution across nights
+# points show each night; jittered
+
+library(ggbreak)
+
+p1_bouts_per_night <- night_summary %>%
+  ggplot(aes(x = season, y = n_bouts, fill = season)) +
+  geom_boxplot(width = 0.55, outlier.shape = NA, alpha = 0.25) +
+  geom_jitter(aes(color = indivID),
+              width = 0.12, height = 0,
+              alpha = 0.6, size = 1.8) +
+  scale_fill_manual(values = season_cols) +
+  scale_color_manual(values = bird_cols) +
+
+  # ---- SHOW ONLY 0–8 ----
+  coord_cartesian(ylim = c(1, 8)) +
+  labs(
+    x = NULL,
+    y = "Bouts per night",
+    title = "Bouts per night by season") +
+
+  theme_classic(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "right") +
+  # AXIS BREAK MARK
+  annotate(
+    "segment",
+    x = 0.55, xend = 0.65,
+    y = 7.6,  yend = 7.9,
+    linewidth = 0.6) +
+  annotate(
+    "segment",
+    x = 0.65, xend = 0.75,
+    y = 7.6,  yend = 7.9,
+    linewidth = 0.6
+  )
+
+p1_bouts_per_night
+
+# this is thrown off because of an outlier:
+p1_bouts_per_night <- night_summary %>%
+  ggplot(aes(x = season, y = n_bouts, fill = season)) +
+  geom_boxplot(width = 0.55, outlier.shape = NA, alpha = 0.25) +
+  geom_jitter(aes(color = indivID), width = 0.12, height = 0, alpha = 0.6, size = 1.8) +
+  scale_fill_manual(values = season_cols) +
+  scale_color_manual(values = bird_cols) +
+  labs(x = NULL, y = "Bouts per night", title = "Bouts per night by season") +
+  theme_classic(base_size = 13) +
+  theme(panel.grid = element_blank(), legend.position = "right")
+
+p1_bouts_per_night
+
+
+# Total hypothermia minutes per night: winter vs spring
+night_summary <- read.csv("Hypothermia_NightSummary_2025-12-30.csv")
+
+p2_total_minutes <- night_summary %>%
+  ggplot(aes(x = season, y = total_hypo_min, fill = season)) +
+  geom_boxplot(width = 0.55, outlier.shape = NA, alpha = 0.6) +
+  geom_jitter(aes(color = indivID), width = 0.12, height = 0, alpha = 0.6, size = 2.8) +
+  scale_fill_manual(values = season_cols) +
+  scale_color_manual(values = bird_cols) +
+  labs(x = NULL, y = "Time in facultative hypothermia (min/night)", 
+       title = "Total hypothermia time per night by season") +
+  theme_classic(base_size = 13) +
+  theme(panel.grid = element_blank(), legend.position = "right")
+
+p2_total_minutes
+
+# Bout duration distribution by season (all bouts pooled, but colored by bird)
+p3_bout_duration_by_season <- bout_summary %>%
+  ggplot(aes(x = season, y = duration_min, fill = season)) +
+  geom_boxplot(width = 0.55, outlier.shape = NA, alpha = 0.25) +
+  geom_jitter(aes(color = indivID), width = 0.12, height = 0, alpha = 0.45, size = 1.4) +
+  scale_fill_manual(values = season_cols) +
+  scale_color_manual(values = bird_cols) +
+  labs(x = NULL, y = "Bout duration (min)", title = "Bout duration by season") +
+  theme_classic(base_size = 13) +
+  theme(panel.grid = element_blank(), legend.position = "right")
+
+p3_bout_duration_by_season
+
+
+# Per-bird bout duration: boxplots (this is the “each roadrunner” view)
+p4_bout_duration_by_bird <- bout_summary %>%
+  mutate(indivID = factor(indivID, levels = c("rr1","rr2","rr3","rr4"))) %>%
+  ggplot(aes(x = indivID, y = duration_min, fill = indivID)) +
+  geom_boxplot(width = 0.6, outlier.shape = NA, alpha = 0.3) +
+  geom_jitter(aes(color = indivID), width = 0.12, height = 0, alpha = 0.35, size = 1.3, show.legend = FALSE) +
+  scale_fill_manual(values = bird_cols) +
+  scale_color_manual(values = bird_cols) +
+  labs(x = "Bird", y = "Bout duration (min)", title = "Bout duration by individual roadrunner") +
+  theme_classic(base_size = 13) +
+  theme(panel.grid = element_blank(), legend.position = "none")
+
+p4_bout_duration_by_bird
+```
+
+
+
+# COOLDOWN RATES to facultative hypothermia (*not* TBMin)
+Quantify the difference in temperature as deltaTb for every 10 min interval (3 timestamp points in our dataset) across the whole temperature trace INTO facultative hypothermia. e.g. line 1-3, line 2-4, line 3-5 etc. Take the max difference, divide that by 10 mins.
+THAT would be max rate of cooling to reach hypothermia. 
+
+And do this in reverse for warming.
+
+Criteria:
+A night is eligible only if the bird actually entered facultative hypothermia: TbMin <= Tb_normo - 4.1.
+Cooling: search the trace from the last observation at/above normothermy through TbMin and retain the steepest 10-min decline.
+Warming: search from TbMin through the first subsequent return to normothermy and retain the steepest 10-min increase.
+Each 10-min rate uses three consecutive 5-min observations: point 1 → point 3.
+```{r}
+# MAXIMUM 10-MINUTE COOLING RATES TO TbMIN
+library(dplyr)
+library(lubridate)
+
+stopifnot(exists("dat2_kept"))
+stopifnot(exists("night_flags"))
+stopifnot(exists("normo"))
+stopifnot(exists("tz_used"))
+
+# Use the exact hypothermic nights already identified upstream
+hypothermic_nights_for_rates <- night_flags %>%
+  filter(enters_hypo) %>%
+  select(indivID, season, plot_date) %>%
+  arrange(indivID, plot_date)
+
+# Check hypothermic-night counts
+hypothermic_nights_for_rates %>%
+  count(indivID, season, name="n_hypothermic_nights")
+
+# Build cooling-rate input data from retained 14:00 -> 14:00 panels
+cooling_df <- dat2_kept %>%
+  inner_join(hypothermic_nights_for_rates,
+             by=c("indivID","season","plot_date")) %>%
+  mutate(
+    indivID=as.character(indivID),
+    temp=as.numeric(temp),
+    date_time_local=with_tz(date_time, tz_used),
+    Tb_normo=as.numeric(normothermy_mean),
+    hypo_threshold=Tb_normo - 4.1
+  ) %>%
+  filter(!is.na(temp), !is.na(date_time_local)) %>%
+  arrange(indivID, plot_date, date_time_local)
+
+# Explicitly identify TbMin and first occurrence of TbMin for each hypothermic night
+cooling_nights <- cooling_df %>%
+  group_by(indivID, season, plot_date) %>%
+  summarise(
+    Tb_normo=first(Tb_normo),
+    hypo_threshold=first(hypo_threshold),
+    TbMin=min(temp, na.rm=TRUE),
+    TbMin_time={
+      m <- min(temp, na.rm=TRUE)
+      idx <- which(temp == m)
+      date_time_local[idx[1]]
+    },
+    .groups="drop"
+  )
+
+# check: every selected night should actually meet the hypothermia criterion
+cooling_nights %>%
+  mutate(entered_hypothermia=TbMin <= hypo_threshold) %>%
+  count(indivID, entered_hypothermia)
+
+# Extract full cooling trace from start of retained 14:00 panel through TbMin
+cooling_trace <- cooling_df %>%
+  inner_join(
+    cooling_nights %>%
+      select(indivID, season, plot_date, TbMin, TbMin_time),
+    by=c("indivID","season","plot_date")
+  ) %>%
+  filter(date_time_local <= TbMin_time) %>%
+  arrange(indivID, plot_date, date_time_local)
+
+# Calculate every overlapping 10-min cooling rate
+# Three consecutive 5-min observations: t, t+5, t+10
+cooling_10min <- cooling_trace %>%
+  group_by(indivID, season, plot_date) %>%
+  arrange(date_time_local, .by_group=TRUE) %>%
+  mutate(
+    time_1=date_time_local,
+    time_2=lead(date_time_local, 1),
+    time_3=lead(date_time_local, 2),
+    Tb_1=temp,
+    Tb_2=lead(temp, 1),
+    Tb_3=lead(temp, 2),
+    interval_1_min=as.numeric(difftime(time_2, time_1, units="mins")),
+    interval_2_min=as.numeric(difftime(time_3, time_1, units="mins")),
+    temp_change_C=Tb_1 - Tb_3,
+    cooling_rate_C_per_min=temp_change_C / interval_2_min) %>%
+  ungroup() %>%
+  filter(
+    !is.na(Tb_3),
+    interval_1_min == 5,
+    interval_2_min == 10,
+    cooling_rate_C_per_min > 0)
+
+# Retain one maximum 10-min cooling rate per hypothermic night
+nightly_cooling <- cooling_10min %>%
+  group_by(indivID, season, plot_date) %>%
+  slice_max(order_by=cooling_rate_C_per_min, n=1, with_ties=FALSE) %>%
+  ungroup() %>%
+  transmute(
+    season,
+    indivID,
+    panel_date=plot_date,
+    TbMin,
+    TbMin_time,
+    max_cooling_window_start=time_1,
+    max_cooling_window_end=time_3,
+    max_cooling_start_Tb=Tb_1,
+    max_cooling_middle_Tb=Tb_2,
+    max_cooling_end_Tb=Tb_3,
+    max_cooling_tempdiff_10min=temp_change_C,
+    max_cooling_rate_per_min=cooling_rate_C_per_min) %>%
+  arrange(season, indivID, panel_date)
+
+nightly_cooling
+
+# Check that every hypothermic night produced a cooling-rate estimate
+cooling_n_check <- hypothermic_nights_for_rates %>%
+  count(indivID, season, name="n_hypothermic_nights") %>%
+  left_join(
+    nightly_cooling %>%
+      count(indivID, season, name="n_cooling_rate_nights"),
+    by=c("indivID","season")) %>%
+  mutate(nights_missing=n_hypothermic_nights - n_cooling_rate_nights) %>%
+  arrange(season, indivID)
+
+cooling_n_check
+
+# Identify any hypothermic nights still missing a valid cooling rate
+missing_cooling_nights <- hypothermic_nights_for_rates %>%
+  anti_join(
+    nightly_cooling %>%
+      transmute(indivID, season, plot_date=panel_date),
+    by=c("indivID","season","plot_date"))
+
+missing_cooling_nights
+
+# Summarize nightly maximum cooling rates by bird
+# Units for all rate columns below = °C/min
+cooling_summary_by_bird <- nightly_cooling %>%
+  group_by(season, indivID) %>%
+  summarise(
+    n_nights=n(),
+    mean=mean(max_cooling_rate_per_min),
+    sd=sd(max_cooling_rate_per_min),
+    min=min(max_cooling_rate_per_min),
+    max=max(max_cooling_rate_per_min),
+    range=max(max_cooling_rate_per_min) - min(max_cooling_rate_per_min),
+    .groups="drop") %>%
+  arrange(season, indivID)
+
+cooling_summary_by_bird
+write.csv(cooling_summary_by_bird, "CoolingSummaryPerBird_2026-08-27.csv", row.names = FALSE)
+```
+
+
+
+# Now grab ambient Temps (Ta) at time of cooling
+This pulls Ta at the last timepoint/timestamp inthe series (i.e., coldest body temp and coldest ambient temp)
+Tb_at_max_cooling = Tb at timestamp 3, the coldest endpoint of the 10-min window
+Ta_at_max_cooling = Ta at that same timestamp
+```{r}
+# ADD Tb AND Ta AT END OF MAXIMUM COOLING WINDOW
+
+# Body temperature at the third timestamp of the 10-min max-cooling window
+nightly_cooling <- nightly_cooling %>%
+  mutate(
+    Tb_at_max_cooling=max_cooling_end_Tb,
+    max_cooling_time=max_cooling_window_end)
+
+# Make Ta lookup from the already timestamp-matched RR + ambient dataset
+cooling_ta_lookup <- rr_all_amb %>%
+  transmute(
+    indivID=as.character(indivID),
+    max_cooling_time=as.POSIXct(dt_rr, tz=tz_used),
+    Ta_at_max_cooling=as.numeric(ta))
+
+# Add Ta at the third timestamp of each maximum-cooling window
+nightly_cooling <- nightly_cooling %>%
+  left_join(
+    cooling_ta_lookup,
+    by=c("indivID","max_cooling_time")) %>%
+  arrange(season, indivID, panel_date)
+
+nightly_cooling
+
+
+# Check variables we care about:
+nightly_cooling %>%
+  select(
+    season,
+    indivID,
+    panel_date,
+    max_cooling_rate_per_min,
+    max_cooling_window_start,
+    max_cooling_time,
+    Tb_at_max_cooling,
+    Ta_at_max_cooling)
+```
+
+
+# PLAYING AROUND WITH PLOTTING COOLING RATES 8/26/
+Relevant for response to reviwers doc
+```{R}
+# Plot nightly maximum cooling rates by individual
+ggplot(nightly_cooling,
+       aes(x=indivID, y=max_cooling_rate_per_min, fill=season)) +
+  geom_boxplot(alpha=0.6, outlier.shape=NA, width=0.6) +
+  geom_jitter(aes(colour=season),
+              width=0.15, alpha=0.7, size=2.5) +
+  scale_fill_manual(values=c(spring="springgreen2",
+                             winter="#1FABEC")) +
+  scale_color_manual(values=c(spring="springgreen2",
+                              winter="#1FABEC")) +
+  labs(
+    x="Individual",
+    y=expression("Maximum cooling rate (°C"~min^{-1}*")")) +
+  theme_classic() +
+  theme(
+    legend.position="none",
+    axis.text.y=element_text(size=10),
+    axis.text.x=element_text(size=10),
+    axis.title=element_text(size=14))
+
+
+# Log scale because RR1 has substantially higher maximum cooling rates
+ggplot(nightly_cooling,
+       aes(x=indivID, y=max_cooling_rate_per_min, fill=season)) +
+  geom_boxplot(alpha=0.6, outlier.shape=NA, width=0.6) +
+  geom_jitter(aes(colour=season),
+              width=0.15, alpha=0.7, size=2.5) +
+  scale_y_log10() +
+  scale_fill_manual(values=c(spring="springgreen2",
+                             winter="#1FABEC")) +
+  scale_color_manual(values=c(spring="springgreen2",
+                              winter="#1FABEC")) +
+  labs(
+    x="Individual",
+    y=expression("Maximum cooling rate (°C"~min^{-1}*", log scale)")) +
+  theme_classic() +
+  theme(
+    legend.position="none",
+    axis.text.y=element_text(size=10),
+    axis.text.x=element_text(size=10),
+    axis.title=element_text(size=14))
+
+# Nightly maximum cooling rates with individual-specific colors
+ggplot(nightly_cooling,
+       aes(x=indivID, y=max_cooling_rate_per_min, fill=indivID)) +
+  geom_boxplot(alpha=0.6, outlier.shape=NA, width=0.6) +
+  geom_jitter(aes(colour=indivID),
+              width=0.15, alpha=0.7, size=2.5) +
+  scale_fill_manual(values=c(
+    rr1="#FF8300",
+    rr2="olivedrab3",
+    rr3="slateblue3",
+    rr4="darkturquoise"
+  )) +
+  scale_color_manual(values=c(
+    rr1="#FF8300",
+    rr2="olivedrab3",
+    rr3="slateblue3",
+    rr4="darkturquoise")) +
+  labs(
+    x="Individual",
+    y=expression("Maximum cooling rate (°C"~min^{-1}*")")) +
+  theme_classic() +
+  theme(
+    legend.position="none",
+    axis.text.y=element_text(size=10),
+    axis.text.x=element_text(size=10),
+    axis.title=element_text(size=14))
+
+
+# Plot Tb against Ta at maximum cooling rate
+ggplot(nightly_cooling,
+       aes(x=Ta_at_max_cooling, y=Tb_at_max_cooling, colour=indivID)) +
+  geom_point(size=3, alpha=0.7) +
+  scale_color_manual(values=c(
+    rr1="#FF8300",
+    rr2="olivedrab3",
+    rr3="slateblue3",
+    rr4="darkturquoise"
+  )) +
+  labs(
+    x=expression(~italic(T)[a]~"at maximum cooling rate (°C)"),
+    y=expression(~italic(T)[b]~"at maximum cooling rate (°C)"),
+    colour="Individual") +
+  theme_classic() +
+  theme(
+    axis.text=element_text(size=10),
+    axis.title=element_text(size=14),
+    legend.title=element_text(size=11),
+    legend.text=element_text(size=10))
+
+
+# Plot Tb against Ta with overall regression
+ggplot(nightly_cooling,
+       aes(x=Ta_at_max_cooling, y=Tb_at_max_cooling, colour=indivID)) +
+  geom_smooth(aes(group=1), method="lm", se=TRUE,
+              colour="black", linewidth=0.8) +
+  geom_point(size=3, alpha=0.7) +
+  scale_color_manual(values=c(
+    rr1="#FF8300",
+    rr2="olivedrab3",
+    rr3="slateblue3",
+    rr4="darkturquoise")) +
+  labs(
+    x=expression(~italic(T)[a]~"at maximum cooling rate (°C)"),
+    y=expression(~italic(T)[b]~"at maximum cooling rate (°C)"),
+    colour="Individual") +
+  theme_classic() +
+  theme(
+    axis.text=element_text(size=10),
+    axis.title=element_text(size=14),
+    legend.title=element_text(size=11),
+    legend.text=element_text(size=10))
+
+
+# Plot maximum cooling rate against Ta at maximum cooling
+ggplot(nightly_cooling,
+       aes(x=Ta_at_max_cooling, y=max_cooling_rate_per_min, colour=indivID)) +
+  geom_point(size=3, alpha=0.7) +
+  scale_color_manual(values=c(
+    rr1="#FF8300",
+    rr2="olivedrab3",
+    rr3="slateblue3",
+    rr4="darkturquoise")) +
+  labs(
+    x=expression(~italic(T)[a]~"at maximum cooling rate (°C)"),
+    y=expression("Maximum cooling rate (°C"~min^{-1}*")"),
+    colour="Individual") +
+  theme_classic() +
+  theme(
+    axis.text=element_text(size=10),
+    axis.title=element_text(size=14),
+    legend.title=element_text(size=11),
+    legend.text=element_text(size=10))
+```
+
+
+
+# REWARMING RATES: From last time a bird is in hypothermia until reaching normothermy
+```{r}
+# MAXIMUM 10-MINUTE REWARMING RATES FROM TbMIN
+# TO DAYTIME NORMOTHERMIC PERIOD
+
+library(dplyr)
+library(lubridate)
+
+stopifnot(exists("dat2_kept"))
+stopifnot(exists("night_flags"))
+stopifnot(exists("normo"))
+stopifnot(exists("tz_used"))
+
+# Use the exact hypothermic nights already identified upstream
+hypothermic_nights_for_rates <- night_flags %>%
+  filter(enters_hypo) %>%
+  select(indivID, season, plot_date) %>%
+  arrange(indivID, plot_date)
+
+# Check hypothermic-night counts
+hypothermic_nights_for_rates %>%
+  count(indivID, season, name="n_hypothermic_nights")
+
+# Build warming-rate input data from retained 14:00 -> 14:00 panels
+warming_df <- dat2_kept %>%
+  inner_join(hypothermic_nights_for_rates,
+             by=c("indivID","season","plot_date")) %>%
+  mutate(
+    indivID=as.character(indivID),
+    temp=as.numeric(temp),
+    date_time_local=with_tz(date_time, tz_used),
+    Tb_normo=as.numeric(normothermy_mean),
+    hypo_threshold=Tb_normo - 4.1
+  ) %>%
+  filter(!is.na(temp), !is.na(date_time_local)) %>%
+  arrange(indivID, plot_date, date_time_local)
+
+# Explicitly identify TbMin and first occurrence of TbMin for each hypothermic night
+warming_nights <- warming_df %>%
+  group_by(indivID, season, plot_date) %>%
+  summarise(
+    Tb_normo=first(Tb_normo),
+    hypo_threshold=first(hypo_threshold),
+    TbMin=min(temp, na.rm=TRUE),
+    TbMin_time={
+      m <- min(temp, na.rm=TRUE)
+      idx <- which(temp == m)
+      date_time_local[idx[1]]
+    },
+    .groups="drop"
+  )
+
+# check: every selected night should meet the hypothermia criterion
+warming_nights %>%
+  mutate(entered_hypothermia=TbMin <= hypo_threshold) %>%
+  count(indivID, entered_hypothermia)
+
+# Extract full warming trace from TbMin through end of retained 14:00 -> 14:00 panel
+# This captures rewarming into the following daytime normothermic period without
+# requiring Tb to equal/exceed the bird's across-day mean normothermy estimate.
+warming_trace <- warming_df %>%
+  inner_join(
+    warming_nights %>%
+      select(indivID, season, plot_date, TbMin, TbMin_time),
+    by=c("indivID","season","plot_date")
+  ) %>%
+  filter(date_time_local >= TbMin_time) %>%
+  arrange(indivID, plot_date, date_time_local)
+
+# Calculate every overlapping 10-min warming rate
+# Three consecutive 5-min observations: t, t+5, t+10
+warming_10min <- warming_trace %>%
+  group_by(indivID, season, plot_date) %>%
+  arrange(date_time_local, .by_group=TRUE) %>%
+  mutate(
+    time_1=date_time_local,
+    time_2=lead(date_time_local, 1),
+    time_3=lead(date_time_local, 2),
+    Tb_1=temp,
+    Tb_2=lead(temp, 1),
+    Tb_3=lead(temp, 2),
+    interval_1_min=as.numeric(difftime(time_2, time_1, units="mins")),
+    interval_2_min=as.numeric(difftime(time_3, time_1, units="mins")),
+    temp_change_C=Tb_3 - Tb_1,
+    warming_rate_C_per_min=temp_change_C / interval_2_min) %>%
+  ungroup() %>%
+  filter(
+    !is.na(Tb_3),
+    interval_1_min == 5,
+    interval_2_min == 10,
+    warming_rate_C_per_min > 0
+  )
+
+# Retain one maximum 10-min warming rate per hypothermic night
+nightly_warming <- warming_10min %>%
+  group_by(indivID, season, plot_date) %>%
+  slice_max(order_by=warming_rate_C_per_min, n=1, with_ties=FALSE) %>%
+  ungroup() %>%
+  transmute(
+    season,
+    indivID,
+    panel_date=plot_date,
+    TbMin,
+    TbMin_time,
+    max_warming_window_start=time_1,
+    max_warming_window_end=time_3,
+    max_warming_start_Tb=Tb_1,
+    max_warming_middle_Tb=Tb_2,
+    max_warming_end_Tb=Tb_3,
+    max_warming_tempdiff_10min=temp_change_C,
+    max_warming_rate_per_min=warming_rate_C_per_min
+  ) %>%
+  arrange(season, indivID, panel_date)
+
+nightly_warming
+
+# Check that every hypothermic night produced a warming-rate estimate
+warming_n_check <- hypothermic_nights_for_rates %>%
+  count(indivID, season, name="n_hypothermic_nights") %>%
+  left_join(
+    nightly_warming %>%
+      count(indivID, season, name="n_warming_rate_nights"),
+    by=c("indivID","season")
+  ) %>%
+  mutate(nights_missing=n_hypothermic_nights - n_warming_rate_nights) %>%
+  arrange(season, indivID)
+
+warming_n_check
+
+# Identify any hypothermic nights still missing a warming-rate estimate
+missing_warming_nights <- hypothermic_nights_for_rates %>%
+  anti_join(
+    nightly_warming %>%
+      transmute(indivID, season, plot_date=panel_date),
+    by=c("indivID","season","plot_date")
+  )
+
+missing_warming_nights
+
+# Summarize nightly maximum warming rates by bird
+# Units = °C/min
+warming_summary_by_bird <- nightly_warming %>%
+  group_by(season, indivID) %>%
+  summarise(
+    n_nights=n(),
+    mean=mean(max_warming_rate_per_min),
+    sd=sd(max_warming_rate_per_min),
+    min=min(max_warming_rate_per_min),
+    max=max(max_warming_rate_per_min),
+    range=max(max_warming_rate_per_min) - min(max_warming_rate_per_min),
+    .groups="drop"
+  ) %>%
+  arrange(season, indivID)
+
+warming_summary_by_bird
+write.csv(warming_summary_by_bird, "WarmingSummaryPerBird_2026-08-27.csv", row.names = FALSE)
+```
+
+
+# And warming rate plots
+Relevant for response to reviewers; plots not in paper
+```{R}
+# Add Tb and Ta at end of maximum-warming window
+nightly_warming <- nightly_warming %>%
+  mutate(
+    Tb_at_max_warming=max_warming_end_Tb,
+    max_warming_time=max_warming_window_end)
+
+warming_ta_lookup <- rr_all_amb %>%
+  transmute(
+    indivID=as.character(indivID),
+    max_warming_time=as.POSIXct(dt_rr, tz=tz_used),
+    Ta_at_max_warming=as.numeric(ta))
+
+nightly_warming <- nightly_warming %>%
+  left_join(
+    warming_ta_lookup,
+    by=c("indivID","max_warming_time")) %>%
+  arrange(season, indivID, panel_date)
+
+
+# Nightly max warming per individual
+# Plot nightly maximum warming rates by individual
+ggplot(nightly_warming,
+       aes(x=indivID, y=max_warming_rate_per_min, fill=season)) +
+  geom_boxplot(alpha=0.6, outlier.shape=NA, width=0.6) +
+  geom_jitter(aes(colour=season),
+              width=0.15, alpha=0.7, size=2.5) +
+  scale_fill_manual(values=c(spring="springgreen2",
+                             winter="#1FABEC")) +
+  scale_color_manual(values=c(spring="springgreen2",
+                              winter="#1FABEC")) +
+  labs(
+    x="Individual",
+    y=expression("Maximum warming rate (°C"~min^{-1}*")")
+  ) +
+  theme_classic() +
+  theme(
+    legend.position="none",
+    axis.text.y=element_text(size=10),
+    axis.text.x=element_text(size=10),
+    axis.title=element_text(size=14)
+  )
+
+# Plot Tb against Ta at maximum warming rate
+ggplot(nightly_warming,
+       aes(x=Ta_at_max_warming, y=Tb_at_max_warming, colour=indivID)) +
+  geom_point(size=3, alpha=0.7) +
+  scale_color_manual(values=c(
+    rr1="#FF8300",
+    rr2="olivedrab3",
+    rr3="slateblue3",
+    rr4="darkturquoise"
+  )) +
+  labs(
+    x=expression(~italic(T)[a]~"at maximum warming rate (°C)"),
+    y=expression(~italic(T)[b]~"at maximum warming rate (°C)"),
+    colour="Individual") +
+  theme_classic() +
+  theme(
+    axis.text=element_text(size=10),
+    axis.title=element_text(size=14),
+    legend.title=element_text(size=11),
+    legend.text=element_text(size=10))
+
+# Plot Tb against Ta with overall regression
+ggplot(nightly_warming,
+       aes(x=Ta_at_max_warming, y=Tb_at_max_warming, colour=indivID)) +
+  geom_smooth(aes(group=1), method="lm", se=TRUE,
+              colour="black", linewidth=0.8) +
+  geom_point(size=3, alpha=0.7) +
+  scale_color_manual(values=c(
+    rr1="#FF8300",
+    rr2="olivedrab3",
+    rr3="slateblue3",
+    rr4="darkturquoise")) +
+  labs(
+    x=expression(~italic(T)[a]~"at maximum warming rate (°C)"),
+    y=expression(~italic(T)[b]~"at maximum warming rate (°C)"),
+    colour="Individual") +
+  theme_classic() +
+  theme(
+    axis.text=element_text(size=10),
+    axis.title=element_text(size=14),
+    legend.title=element_text(size=11),
+    legend.text=element_text(size=10))
+
+# Plot maximum warming rate against Ta at maximum warming
+ggplot(nightly_warming,
+       aes(x=Ta_at_max_warming, y=max_warming_rate_per_min, colour=indivID)) +
+  geom_point(size=3, alpha=0.7) +
+  scale_color_manual(values=c(
+    rr1="#FF8300",
+    rr2="olivedrab3",
+    rr3="slateblue3",
+    rr4="darkturquoise")) +
+  labs(
+    x=expression(~italic(T)[a]~"at maximum warming rate (°C)"),
+    y=expression("Maximum warming rate (°C"~min^{-1}*")"),
+    colour="Individual") +
+  theme_classic() +
+  theme(
+    axis.text=element_text(size=10),
+    axis.title=element_text(size=14),
+    legend.title=element_text(size=11),
+    legend.text=element_text(size=10))
+```
+
+
+
+# HETEROTHERMY INDEX
+Boyles et al. define HI as a modified standard deviation around Tb-mod, using every sampled body-temperature value during the chosen sampling period. They recommend estimating Tb-mod as the modal recorded temperature (or the highest-temperature mode for a multimodal distribution), and emphasize that HI incorporates all collected Tb data. For our analysis, we want to substitute each bird's already-estimated normothermy_mean for Tb-mod.
+
+Tb_mod = normothermy_mean
+Tb_i   = every 5-min Tb reading
+n      = total number of non-missing Tb readings for that bird
+```{r}
+# HETEROTHERMY INDEX (HI) BY INDIVIDUAL, following Boyles et al. 2010
+
+stopifnot(exists("dat2_kept"))
+
+HI_by_bird <- dat2_kept %>%
+  mutate(
+    indivID=as.character(indivID),
+    temp=as.numeric(temp),
+    Tb_mod=as.numeric(normothermy_mean)) %>%
+  filter(!is.na(temp), !is.na(Tb_mod)) %>%
+  group_by(indivID, season) %>%
+  summarise(
+    Tb_mod=first(Tb_mod),
+    n_readings=n(),
+    sum_squared_deviations=sum((Tb_mod - temp)^2),
+    HI=sqrt(sum_squared_deviations / (n_readings - 1)),
+    .groups="drop") %>%
+  arrange(season, indivID)
+HI_by_bird
+
+HI_by_bird %>% select(indivID, season, Tb_mod, n_readings, HI)
+
+
+###################
+# DAILY HETEROTHERMY INDEX (HI)
+# Now calculate Heterothermy Index for each 24-hr period
+# 14:00 -> 14:00 analysis panels
+
+stopifnot(exists("dat2_kept"))
+
+HI_by_day <- dat2_kept %>%
+  mutate(
+    indivID=as.character(indivID),
+    temp=as.numeric(temp),
+    Tb_mod=as.numeric(normothermy_mean)) %>%
+  filter(!is.na(temp), !is.na(Tb_mod)) %>%
+  group_by(indivID, season, plot_date) %>%
+  summarise(
+    Tb_mod=first(Tb_mod),
+    n_readings=n(),
+    sum_squared_deviations=sum((Tb_mod - temp)^2),
+    HI=sqrt(sum_squared_deviations / (n_readings - 1)),
+    .groups="drop") %>%
+  arrange(season, indivID, plot_date)
+HI_by_day
+
+
+# Check the number of days per bird
+HI_by_day %>% count(indivID, season, name="n_HI_days")
+
+# Inspect the daily values
+HI_by_day %>% select(indivID, season, plot_date, Tb_mod, n_readings, HI)
+write.csv(HI_by_day, "HeterothermyIndex_ByDay_2026-08-29.csv", row.names = FALSE)
+
+# summarize HI per bird
+HI_summary_by_bird <- HI_by_day %>%
+  group_by(season, indivID) %>%
+  summarise(
+    n_days=n(),
+    mean_HI=mean(HI),
+    sd_HI=sd(HI),
+    min_HI=min(HI),
+    max_HI=max(HI),
+    range_HI=max(HI) - min(HI),
+    .groups="drop") %>%
+  arrange(season, indivID)
+HI_summary_by_bird
+
+# check to see how many times we see  daily readings with the right number 
+HI_by_day %>% count(n_readings, sort=TRUE)
+# If some panels have substantially fewer readings, their HI values are still calculable, but unequal sampling completeness can affect comparability. Boyles et al. explicitly note that HI is sensitive to sample size when samples are small and that sampling interval/study length influence bias.
+```
+
+
+# Plotting Heterothermy Index data
+These plots are prelim/descriptive only - not in paper
+```{r}
+# Plot daily Heterothermy Index by individual
+# Color by season
+ggplot(HI_by_day,
+       aes(x=indivID, y=HI, fill=season)) +
+  geom_boxplot(alpha=0.6, outlier.shape=NA, width=0.6) +
+  geom_jitter(aes(colour=season),
+              width=0.15, alpha=0.7, size=2.5) +
+  scale_fill_manual(values=c(spring="springgreen2",
+                             winter="#1FABEC")) +
+  scale_color_manual(values=c(spring="springgreen2",
+                              winter="#1FABEC")) +
+  labs(
+    x="Individual",
+    y="Heterothermy Index (°C)") +
+  theme_classic() +
+  theme(
+    legend.position="none",
+    axis.text.y=element_text(size=10),
+    axis.text.x=element_text(size=10),
+    axis.title=element_text(size=14))
+
+# Other exploratory plots:
+# Combine daily HI with maximum cooling and warming rates
+HI_rates <- HI_by_day %>%
+  select(indivID, season, plot_date, HI) %>%
+  left_join(
+    nightly_cooling %>%
+      select(indivID, season, panel_date, max_cooling_rate_per_min),
+    by=c("indivID","season","plot_date"="panel_date")) %>%
+  left_join(
+    nightly_warming %>%
+      select(indivID, season, panel_date, max_warming_rate_per_min),
+    by=c("indivID","season","plot_date"="panel_date"))
+
+HI_rates
+
+# HI vs max cooling rate
+ggplot(HI_rates,
+       aes(x=max_cooling_rate_per_min, y=HI, colour=indivID)) +
+  geom_point(size=3, alpha=0.7) +
+  scale_color_manual(values=c(
+    rr1="#FF8300",
+    rr2="olivedrab3",
+    rr3="slateblue3",
+    rr4="darkturquoise")) +
+  labs(
+    x=expression("Maximum cooling rate (°C"~min^{-1}*")"),
+    y="Heterothermy Index (°C)",
+    colour="Individual") +
+  theme_classic() +
+  theme(
+    axis.text=element_text(size=10),
+    axis.title=element_text(size=14),
+    legend.title=element_text(size=11),
+    legend.text=element_text(size=10))
+
+# HI vs max warming rate
+ggplot(HI_rates,
+       aes(x=max_warming_rate_per_min, y=HI, colour=indivID)) +
+  geom_point(size=3, alpha=0.7) +
+  scale_color_manual(values=c(
+    rr1="#FF8300",
+    rr2="olivedrab3",
+    rr3="slateblue3",
+    rr4="darkturquoise"
+  )) +
+  labs(
+    x=expression("Maximum warming rate (°C"~min^{-1}*")"),
+    y="Heterothermy Index (°C)",
+    colour="Individual"
+  ) +
+  theme_classic() +
+  theme(
+    axis.text=element_text(size=10),
+    axis.title=element_text(size=14),
+    legend.title=element_text(size=11),
+    legend.text=element_text(size=10)
+  )
+```
+
+
+ 
+ # ----- END SCRIPT

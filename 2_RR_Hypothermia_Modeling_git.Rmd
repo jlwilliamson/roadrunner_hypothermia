@@ -1,0 +1,2451 @@
+---
+title: "Roadrunner Hypothermia Modeling"
+author: "Jessie Williamson"
+date: "Created: 2020-06-17; last revised 2026-12-04"
+output: html_document
+---
+
+The following script details analysis for Williamson et al. on heterothermy of Greater Roadrunners (*Geococcyx californianus*). 
+
+In this script, processed data are read in from 1_RR_Hypothermia_ProcessingStats_git.Rmd to model environmental determinants of Tb. 
+
+Note that we changed the term 'facultative hypothermia' to 'heterothermy' in the *Journal of Thermal Biology* manuscript during revision, in order to be consistent with updated terminology in the field; however, there are still instances in which 'facultative hypothermia' is used in the code. 
+
+
+-----
+
+```{R, echo=FALSE}
+# I set some GLOBAL R chunk options here.
+#   (to hide this message add "echo=FALSE" to the code chunk options)
+
+knitr::opts_chunk$set(comment = NA, message = FALSE, warning = FALSE, width = 100)
+knitr::opts_chunk$set(fig.align = "center", fig.height = 4, fig.width = 6)
+
+#knitr::opts_chunk$set(cache = TRUE, autodep=TRUE)
+knitr::opts_chunk$set(cache = TRUE, autodep=TRUE)
+```
+
+
+# Load packages
+```{R}
+library(car)
+library(GGally)
+library(Hmisc)
+library(gridExtra)
+library(stats)
+library(gplots)
+library(ggplot2)
+library(stats4) # Forces knitr to work when it's being wonky
+library(PMCMR) #Allows Kruskal-Wallis post-hocs
+library(dplyr)
+library(lubridate)
+
+# Modeling packages 
+library(nlme)
+library(lme4)
+library(AICcmodavg)
+library(MuMIn)
+library(glmulti)
+library(lsmeans)
+library(rsq) # get r-squared values from GLM
+library(r2glmm) # for R^2 values from lmer() and glmer()
+library(multcompView) # related to multiple comparisons?
+library(jtools) # interaction plots 
+library(interactions) # interaction plots 
+library(broom)
+library(stargazer) # model output tables
+library(ggeffects) # for estimating model predictions from mixed effects models
+library(ggbeeswarm)
+library(emmeans)
+
+library(dplyr)
+library(tidyr)
+```
+
+
+---
+
+# Clear workspace and set WD
+```{R}
+rm(list=ls(all=TRUE)) # clear workspace 
+setwd("/Users/Jessie/Dropbox (MSBbirds)/Rdirectory/Roadrunner_FacultativeHypothermia")
+```
+
+
+# Load in data 
+```{r}
+source("ada_functions.R") # Load useful functions (Erik's ADA functions for clean & collated lm diag plots)
+
+# Read in processed roadrunner data file combining all our data + Vehrencamp 1982
+# Made in 1_RR_Hypothermia_Processing Stats
+rr_all <- read.csv("AllRoadrunnerData_filtered_2025-12-30.csv")
+# Previous version 2025-12-23
+
+# Read in minmax dataset
+# Made in 1_RR_Hypothermia_Processing Stats
+minmax <- read.csv("Roadrunner_MinMaxData_NM-and-CA_2025-12-30.csv")
+minmax_reviewer <- read.csv("Roadrunner_MinMaxData_NM-and-CA_REVIEWER_VERSION_2026-08-26.csv") # FOR REVIEWER 2
+  # minmax_reviewer includes a variable for "Ta_at_TbMin" in response to reviewer 2 comments
+
+# Now create a version w/ only NM data (mostly for plotting)
+# Filter to New Mexico birds only
+minmax_nm <- minmax %>% filter(state == "newmexico")
+minmax_ca <- minmax %>% filter(state == "california")
+```
+
+
+
+-----
+
+
+# Predictor scatterplot matrix to assess distributions for modeling 
+```{r}
+# predictors from 'raw' dataset 
+p <- ggpairs(subset(minmax, select = c(tbmin, tbmax, tbflux, tamin, tamax, taflux))); print(p)
+# Looks *ok* in terms of correlations and shape of distributions
+# Vehrencamp data for rr5 has a big outlier tamax and taflux, but we really need that point 
+
+# qqPlots for normality
+qqPlot(minmax$tbmin) 
+qqPlot(minmax$tbmax) 
+qqPlot(minmax$tbflux) 
+qqPlot(minmax$tamin)   
+qqPlot(minmax$tamax) 
+qqPlot(minmax$taflux) 
+
+# predictors from minmax dataset - RR temps
+p <- ggpairs(subset(minmax, select = c(sex, season, tbmin, tbmax, tbflux))); print(p)
+# Some interesting differences between Tbs and sex; and between Tbs and season
+
+# predictors from minmax dataset - Ambient
+p <- ggpairs(subset(minmax, select = c(state, season, tamin, tamax, taflux))); print(p)
+# Enviro (ambient temp) differences between seasons and states 
+```
+
+
+
+### EXPLORATORY PLOTS 
+
+# These go into making Fig. 1 (but note that these are not figure 1 plots - those are below)
+```{r}
+library(ggbeeswarm)
+
+# Based on some initial patterns in the data, as seen in ggpairs, above 
+# NOTE: All the error messages related to "removed rows containing non-finite values" are caused by using dataset w/ NAs
+
+# BOXPLOTS OF BODY TEMP V. SEASON 
+# Boxplot of differences in Tbmin w/ season
+(p1 <- ggplot(minmax_nm, aes(x = season, y = tbmin)) +
+        geom_quasirandom(aes(color=season), width=0.4, size=2.0, alpha=0.7) + 
+            # add size=here to adjust size; width=spread betwen points, default = 0.4
+         geom_boxplot(aes(fill=factor(season)), outlier.shape=NA, alpha=0.7) +
+       # stat_summary(fun=mean, colour="firebrick1", geom="point", shape=18, size=6) + # Red diamonds at mean 
+        theme_classic() +   # theme_classic() removes all gridlines; theme_bw() retains subtle nice gridlines           
+        theme(panel.grid.minor = element_blank()) +
+        #scale_y_discrete(limits = c(1,2,3),labels=c(10,100,1000)) +
+        scale_y_continuous(limits=c(29,39), breaks = c(30,32,34,36,38)) + # y-axis temps
+       # scale_fill_manual(values = c("#EC590E", "#2789F1")) + # orange, blue 
+        scale_fill_manual(values = c("#FF8300", "#1FABEC")) + # orange, blue 
+        # Tried darkorange for spring and cornflower blue for winter 
+        scale_x_discrete(labels = c("Spring","Winter")) +
+        coord_cartesian(ylim=c(29.6,38.3)) +
+        labs(y=expression(~italic(T)[b]~"Minimum"~"(°C)"), # Hella confusing formatting for x and y axis labels 
+             x="Season") +
+   #    labs(x="Season",y="Tbmin (°C)") +
+     #   theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+        theme(legend.position = "none") +
+        ggtitle("D") + # Assign panel number/header
+        theme(plot.title.position = "plot", # parameter "plot" specifies that you want "title" flush with y-axis
+              plot.title = element_text(face="bold")) + # This makes panel header bold 
+      # This is good for labeling figure panels! Avoids having to manually toy w/ hjust and vjust
+        theme(axis.text.y=element_text(size=10), axis.text.x=element_text(size=12), axis.title=element_text(size=14))
+)
+#ggsave(p1, filename="p1_Tbmin_vs_season_Boxplot_2025-12-30.pdf", height=7, width=9, units="in")
+
+
+# Boxplot of differences in Tbmin w/ season
+(p2 <- ggplot(minmax_nm, aes(x = season, y = tbmax)) +
+        geom_quasirandom(aes(color=season), width=0.4, size=2.0, alpha=0.7) + 
+            # add size=here to adjust size; width=spread betwen points, default = 0.4
+         geom_boxplot(aes(fill=factor(season)), outlier.shape=NA, alpha=0.7) +
+       # stat_summary(fun=mean, colour="firebrick1", geom="point", shape=18, size=6) + # Red diamonds at mean 
+        theme_classic() +   # theme_classic() removes all gridlines            
+        theme(panel.grid.minor = element_blank()) +
+        #scale_y_discrete(limits = c(1,2,3),labels=c(10,100,1000)) +
+        scale_y_continuous(limits=c(40,43), breaks = c(40,40.5,41,41.5,42,42.5)) + # y-axis temps
+        scale_fill_manual(values = c("#FF8300", "#1FABEC")) + #orange, blue
+        scale_x_discrete(labels = c("Spring","Winter")) +
+        coord_cartesian(ylim=c(40,42.6)) +
+        labs(y=expression(~italic(T)[b]~"Maximum"~"(°C)"), # Hella confusing formatting for x and y axis labels 
+             x="Season") +
+      #  labs(x="Season",y="Tbmax (°C)") +
+       # theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+        theme(legend.position = "none") +
+        ggtitle("E") + # Assign panel number/header
+        theme(plot.title.position = "plot", # parameter "plot" specifies that you want "title" flush with y-axis
+              plot.title = element_text(face="bold")) + # This makes panel header bold 
+      # This is good for labeling figure panels! Avoids having to manually toy w/ hjust and vjust
+        theme(axis.text.y=element_text(size=10), axis.text.x=element_text(size=12), axis.title=element_text(size=14))
+)
+#ggsave(p2, filename="p2_Tbmax_vs_season_Boxplot_2025-12-30.pdf", height=7, width=9, units="in")
+# Black point indicate rates, box plots (colored by season) show spread of data, Red diamonds indicate means 
+
+
+# Boxplot of differences in Tbflux w/ season
+(p3 <- ggplot(minmax_nm, aes(x = season, y = tbflux)) +
+        geom_quasirandom(aes(color=season), width=0.4, size=2.0, alpha=0.7) + 
+            # add size=here to adjust size; width=spread betwen points, default = 0.4
+         geom_boxplot(aes(fill=factor(season)), outlier.shape=NA, alpha=0.7) +
+       # stat_summary(fun=mean, colour="firebrick1", geom="point", shape=18, size=6) + # Red diamonds at mean 
+        theme_classic() +   # theme_classic() removes all gridlines            
+        theme(panel.grid.minor = element_blank()) +
+        #scale_y_discrete(limits = c(1,2,3),labels=c(10,100,1000)) +
+        scale_y_continuous(limits=c(3,13), breaks = c(4,6,8,10,12)) + # y-axis temps
+        scale_fill_manual(values = c("#FF8300", "#1FABEC")) + #orange, blue
+        scale_x_discrete(labels = c("Spring","Winter")) +
+        coord_cartesian(ylim=c(3,12.5)) +
+        labs(y=expression(~italic(T)[b]~"Flux"~"(°C)"), # Hella confusing formatting for x and y axis labels 
+             x="Season") +
+     #   labs(x="Season",y="Tbflux (°C)") +
+       # theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+        theme(legend.position = "none") +
+        ggtitle("F") + # Assign panel number/header
+        theme(plot.title.position = "plot", # parameter "plot" specifies that you want "title" flush with y-axis
+              plot.title = element_text(face="bold")) + # This makes panel header bold 
+      # This is good for labeling figure panels! Avoids having to manually toy w/ hjust and vjust
+        theme(axis.text.y=element_text(size=10), axis.text.x=element_text(size=12), axis.title=element_text(size=14))
+)
+#ggsave(p3, filename="p3_Tbflux_vs_season_Boxplot_2025-12-30.pdf", height=7, width=9, units="in")
+# Black point indicate rates, box plots (colored by season) show spread of data, Red diamonds indicate means 
+
+```
+
+
+-----
+
+
+#### MODELING 
+
+Modeling approach: We're interested in modeling three important responses: Tbmin, Tbmax, and Tbflux. Each model will contain an ambient temperature aspect as a proxy for environmental variation, and each will contain state as a proxy for geography. 
+
+All models should have random effect of individual. We expect variation among individuals, but we aren't interested in quantifying individual variation: we just want to know whether predictors affect body temperature and we want to control for the variation among individuals. A random effect of + (1|indivID) in mixed models will allow us to account for these expected correlations between data from different individuals. It will also enable us to estimate fewer parameters, which is important given our small dataset. 
+
+
+# Prep the data for modeling: Make subsets and remove NAs
+It is good practice to standardize explanatory variables before proceeding so that they have a mean of zero (“centering”) and standard deviation of one (“scaling”). This ensures that the estimated coefficients are all on the same scale, making it easier to compare effect sizes. BUT, because our temperature variables are all on the same scale and because centering doesn't really affect our results in this case, just plot raw data. 
+```{r}
+# Make subsets 
+library(tidyr)
+
+# Select variables we want and coerce factors 
+prep_model_df <- function(df, cols_keep) {
+  df %>%
+    dplyr::select(all_of(cols_keep)) %>%
+    drop_na() %>%
+    mutate(
+      indivID = as.factor(indivID),
+      sex     = as.factor(sex),
+      season  = as.factor(season),
+      state   = as.factor(state))
+}
+
+# model-specific full datasets
+tbmin.sub  <- prep_model_df(minmax, c("indivID","sex","season","state","date","tbmin","tamin")) # 86 obs
+tbmin.sub.reviewer  <- prep_model_df(minmax_reviewer, c("indivID","sex","season","state","date","tbmin","tamin", "ta_at_tbmin")) # 83 obs
+  # Note that this has fewer obs than tbmin.sub because we don't have exact corresponding Ta data from CA birds; only what was obtainable from Vehrencamp
+tbmax.sub  <- prep_model_df(minmax, c("indivID","sex","season","state","date","tbmax","tamax")) # 87 obs
+tbflux.sub <- prep_model_df(minmax, c("indivID","sex","season","state","date","tbflux","taflux")) # 85 obs
+
+# NM-only subsets (for seasonal plasticity models) 
+tbmin_nm   <- tbmin.sub  %>% filter(state == "newmexico") # 83 obs
+tbmin_nm_reviewer   <- tbmin.sub.reviewer  %>% filter(state == "newmexico") # 83 obs
+tbmax_nm   <- tbmax.sub  %>% filter(state == "newmexico") # 83 obs
+tbflux_nm  <- tbflux.sub %>% filter(state == "newmexico") # 83 obs
+
+# Spring-only subsets (for geographic comparisons)
+tbmin_spring  <- tbmin.sub  %>% filter(season == "spring") # 42 obs 
+tbmax_spring  <- tbmax.sub  %>% filter(season == "spring") # 43 obs
+tbflux_spring <- tbflux.sub %>% filter(season == "spring") # 41 obs
+
+# Check structure and relevel factors
+# Note that a lot of these are showing 'shadow' levels that we need to ensure are corrected before we start modeling
+str(tbmin_nm)
+tbmin_nm$indivID <- factor(tbmin_nm$indivID, levels = c("rr1", "rr2", "rr3", "rr4")); str(tbmin_nm$indivID)
+tbmin_nm$state <- factor(tbmin_nm$state, levels = c("newmexico")); str(tbmin_nm$state)
+str(tbmax_nm)
+tbmax_nm$indivID <- factor(tbmin_nm$indivID, levels = c("rr1", "rr2", "rr3", "rr4")); str(tbmax_nm$indivID)
+tbmax_nm$state <- factor(tbmin_nm$state, levels = c("newmexico")); str(tbmax_nm$state)
+str(tbflux_nm)
+tbflux_nm$indivID <- factor(tbmin_nm$indivID, levels = c("rr1", "rr2", "rr3", "rr4")); str(tbflux_nm$indivID)
+tbflux_nm$state <- factor(tbmin_nm$state, levels = c("newmexico")); str(tbflux_nm$state)
+str(tbmin_spring)
+tbmin_spring$indivID <- factor(tbmin_spring$indivID, levels = c("rr1", "rr2", "rr5", "rr6")); str(tbmin_spring$indivID)
+tbmin_spring$state <- factor(tbmin_spring$state, levels = c("california", "newmexico")); str(tbmin_spring$state)
+str(tbmax_spring)
+tbmax_spring$indivID <- factor(tbmax_spring$indivID, levels = c("rr1", "rr2", "rr5", "rr6")); str(tbmax_spring$indivID)
+tbmax_spring$state <- factor(tbmax_spring$state, levels = c("california", "newmexico")); str(tbmax_spring$state)
+str(tbflux_spring)
+tbflux_spring$indivID <- factor(tbflux_spring$indivID, levels = c("rr1", "rr2", "rr5", "rr6")); str(tbflux_spring$indivID)
+tbflux_spring$state <- factor(tbflux_spring$state, levels = c("california", "newmexico")); str(tbflux_spring$state)
+
+# Check complete cases
+stopifnot(all(complete.cases(tbmin_nm)))
+stopifnot(all(complete.cases(tbmax_nm)))
+stopifnot(all(complete.cases(tbflux_nm)))
+stopifnot(all(complete.cases(tbmin_spring)))
+stopifnot(all(complete.cases(tbmax_spring)))
+stopifnot(all(complete.cases(tbflux_spring)))
+
+# mixed model function for testing for overdispersion (pulled this from Mixed-Effects Models.R file)
+# Function to test whether dispersion is significantly different than 1
+# leave everything as is, except specify your model name on the last line 
+overdisp_fun <- function(model) {
+  ## number of variance parameters in an n-by-n variance-covariance matrix
+  vpars <- function(m) {
+    nrow(m) * (nrow(m) + 1)/2
+  }
+  # The next two lines calculate the residual degrees of freedom
+  model.df <- sum(sapply(VarCorr(model), vpars)) + length(fixef(model))
+  rdf <- nrow(model.frame(model)) - model.df
+  rp <- residuals(model, type = "pearson")  # extracts the Pearson residuals
+  Pearson.chisq <- sum(rp^2)
+  prat <- Pearson.chisq/rdf
+  pval <- pchisq(Pearson.chisq, df = rdf, lower.tail = FALSE) # Generates p-value; If < 0.05, data are overdispersed
+  c(chisq = Pearson.chisq, ratio = prat, rdf = rdf, p = pval)
+}
+
+# Notet baselines for predictor variables: 
+# season baseline = spring
+# state baseline = california 
+```
+
+
+# Center predictors that will be used in seasonal plasticity models
+Centering redefines zero to be a typical value instead of a zero (which isn't meaningful for temperature, often.) Centering continuous predictors—especially those involved in interactions—ensures that model coefficients represent effects at biologically meaningful conditions rather than at arbitrary or unobserved values.
+```{r}
+# Median-center continuous predictors used in interactions
+# (keeps originals for transparency / plotting)
+tbmin_nm$tamin_c  <- tbmin_nm$tamin  - median(tbmin_nm$tamin,  na.rm = TRUE)
+tbmax_nm$tamax_c  <- tbmax_nm$tamax  - median(tbmax_nm$tamax,  na.rm = TRUE)
+tbflux_nm$taflux_c <- tbflux_nm$taflux - median(tbflux_nm$taflux, na.rm = TRUE)
+tbmin_spring$tamin_c <- tbmin_spring$tamin - median(tbmin_spring$tamin, na.rm = TRUE)
+tbmax_spring$tamax_c <- tbmax_spring$tamax - median(tbmax_spring$tamax, na.rm = TRUE)
+tbflux_spring$taflux_c <- tbflux_spring$taflux - median(tbflux_spring$taflux, na.rm = TRUE)
+
+# checks (should be ~0)
+median(tbmin_nm$tamin_c,  na.rm = TRUE)
+median(tbmax_nm$tamax_c,  na.rm = TRUE)
+median(tbflux_nm$taflux_c, na.rm = TRUE)
+median(tbmin_spring$tamin_c, na.rm = TRUE)
+median(tbmax_spring$tamax_c, na.rm = TRUE)
+median(tbflux_spring$taflux_c, na.rm = TRUE)
+```
+
+
+
+# MODEL SET 1 (SEASONAL PLASTICITY), MODEL 1: TbMin 
+
+# Model Set 1, Model 1: Pre-modeling diagnostic check & visualize interaction w/ interaction plot 
+Before even fitting model, do a first pass at fit checks; take a look at interactions w/ an interaction plot 
+```{r}
+## THIS IS ALL JUST FITCHECK -- REAL MODELS BELOW
+
+# Fit a basic glm w/ out random effect to look at lm_diag_plots and assess fit
+# Don't bother w/ summary (estimates will change), *but* it will give you an approximation of fit, influential values, etc.
+# tbmin.fitcheck <- glm(tbmin ~ tamin_c*season + state, data=tbmin_nm)
+# lm_diag_plots(tbmin.fitcheck)
+# Things look ok; nothing with particularly high Cook's D or leverage that'd be influencing estimates 
+
+
+#######
+
+# Calculate the cell means for each (tamin, season) combination to be able to plot interactions using plyr
+
+# Take grand mean of all roadrunner tbmin
+mean(tbmin_nm[, "tbmin"])
+rr.mean <- tbmin_nm %>% summarise(m = mean(tbmin, na.rm = TRUE))
+# no value is indicated =it will just take grand mean
+
+# Means per dataset
+rr.mean.tamin <- tbmin_nm %>% group_by(tamin) %>% summarise(mean = mean(tbmin, na.rm = TRUE), .groups = "drop"); rr.mean.tamin
+rr.mean.season <- tbmin_nm %>% group_by(season) %>% summarise(mean = mean(tbmin, na.rm = TRUE), .groups = "drop"); rr.mean.season
+rr.mean.both <- tbmin_nm %>% group_by(tamin, season) %>% summarise(mean = mean(tbmin, na.rm = TRUE), .groups = "drop"); rr.mean.both
+
+# Visualize the interaction of tamin and season to confirm whether this will be important/is valid as a term in models
+p <- ggplot(tbmin_nm, aes(x = tamin, y = tbmin, colour = season))
+# p <- p + geom_boxplot(alpha = 0.5, outlier.size=0.1) # Add this back if categorical x-axis variable 
+#p <- p + geom_point(data = rr.mean.both, aes(y = mean), size = 4) 
+p <- p + geom_line(data = rr.mean.both, aes(y = mean, group = season), size = 1.5)
+p <- p + labs(title = "Interaction plot: Season by TaMin", y = "TbMin")
+print(p)
+# notice rr.mean.both being called; specifying means for each group 
+# This plot suggests strong interactions between TaMin and Season
+# (no interaction indicated by parallel lines/no crossing or criss-crossing of lines)
+
+# Here is a simplified version so you can actdually interpret what's going on: 
+p <- ggplot(tbmin_nm, aes(x = tamin, y = tbmin, colour = season))
+# p <- p + geom_boxplot(alpha = 0.5, outlier.size=0.1) # Add this back if categorical x-axis variable 
+p <- p + geom_point(data = rr.mean.both, aes(y = mean), size = 2) 
+p <- p + stat_smooth(data = rr.mean.both, aes(y = mean, group = season), size = 1.5, method="lm")
+p <- p + labs(title = "Simplified interaction plot: Season by TaMin", y = "TbMin")
+print(p)
+# Change to method="lm" for simplistic straight line version that makes for easy interpretation
+# And for even simpler interpretation, code out geom_point 
+
+# the above simplified plot but with individual-level data vs means:
+p <- ggplot(tbmin_nm, aes(x = tamin + mean(tamin), y = tbmin, colour = season))
+# p <- p + geom_boxplot(alpha = 0.5, outlier.size=0.1) # Add this back if categorical x-axis variable 
+p <- p + geom_point(data = tbmin_nm, aes(y = tbmin), size = 2) 
+p <- p + stat_smooth(data = tbmin_nm, aes(y = tbmin, group = season), size = 1.5, method="lm")
+p <- p + labs(title = "Simplified interaction plot: Season by TaMin (NM only)", y = "TbMin", x="TaMin")
+print(p)
+```
+
+
+# Model Set 1, Model 1, TbMin: Fit model and assess fit 
+Data normally-distributed, determined by examining qqplots, so lmer() is ok. Distribution shape isn't perfect, but histogram and qqPlots look ok. I specify family=gaussian in models because data come from a continuous probability distribution (if discrete, family would be poisson). 
+```{r}
+# Fit full model 
+tbmin.full <- lmer(tbmin ~ tamin_c*season + (1|indivID), data=tbmin_nm) 
+summary(tbmin.full)
+Anova(tbmin.full, type=3)
+round(AIC(tbmin.full), 3) # 281.854
+
+# Check assumptions w/ diagnostic plots (lm_diag_plots function doesn't work w/ S4 class)
+# See good diagnostics interpretation description on pg. 292 of Discovering Statistics in R
+
+# DIAGNOSTICS
+# Residuals vs. fitted values 
+plot(tbmin.full) # looks alright, no patterns evident 
+
+hist((resid(tbmin.full) - mean(resid(tbmin.full))) / sd(resid(tbmin.full)), freq = FALSE); curve(dnorm, add = TRUE)
+# Check distribution with normal curve overlaid 
+plot(resid(tbmin.full))
+# Resid plots: No more than ~5% of cases should have abs values above 2; no more than ~1% should have abs values above 2.5
+# Any absolute value above 3 is an outlier 
+
+# QQPLOT 
+qqnorm(resid(tbmin.full))
+qqline(resid(tbmin.full))  # Some points off at the tails, but nothing crazy suspect
+
+# COOK'S D
+plot(cooks.distance(tbmin.full)) # Any value above Cook's D of 1.0 is a highly influential value
+# things look good 
+
+# LEVERAGE 
+plot(hatvalues(tbmin.full)) # this shows you leverage 
+
+# Variance explained by random effect of +(1|indivID): 
+tbmin.full.var <- (0.2436 / (0.2436 + 1.3292)); tbmin.full.var # 15.4% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+
+#######
+
+# REDUCE MODEL 
+
+# The above linear model is our final model 
+# model can’t be reduced because interaction is significant; thus, main effects can’t be removed). 
+# This also means that our slopes are not equal.
+
+#######
+
+# Final model 
+tbmin.final <- tbmin.full
+summary(tbmin.final)
+Anova(tbmin.final, type=3)
+round(AIC(tbmin.final), 3) # 281.854
+# When to use sums of squares types: Use Type I only when there is a serious theoretical reason for it, 
+# Use Type II when there is no interaction, use Type III when there is interaction.
+
+# Variance explained by random effect of +(1|indivID): 
+tbmin.final.var <- (0.2436 / (0.2436 + 1.3292)); tbmin.final.var # 15.5% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+# 0.154883
+
+# Examine variance-covariance matrix
+# Variance (aka how much a single variable varies; aka spread) on the diagonal 
+# Covariance (how changes in one variable are associated with changes in a second variable) on off diagonals
+# High covariance (>0.8) between two predictors suggests multicollinearity; best suggestion is to drop one variable
+# High correlation betwen a predictor and the intercept isn't a big deal
+vcov(tbmin.final) # Nothing highly correlated; looks ok
+
+#######
+
+# Fit null model 
+tbmin.null <- lmer(tbmin ~ 1 + (1|indivID), data=tbmin_nm) 
+summary(tbmin.null)
+Anova(tbmin.null, type=3)
+round(AIC(tbmin.null), 3) # 312.973
+
+#######
+
+# Compare null and final models
+# Note: this comparison automatically refits models with REML=FALSE (aka no ML), so comparison is ok
+tbmin.comparison <- anova(tbmin.final, tbmin.null); tbmin.comparison
+# These two models are significantly different; final fits significantly better than null 
+
+# Compare null and full AIC scores
+AIC(tbmin.final, tbmin.null) # tbmin.final is better than null
+
+#######
+
+# CALCULATE R^2 
+tbmin.final.r2.mumin <- MuMIn::r.squaredGLMM(tbmin.final); tbmin.final.r2.mumin # use R2m value for marginal R^2
+
+# R^2 for final model is 0.6891726
+
+# Now get table ranked by deltaAICC with relevant model parameters
+model.sel(tbmin.final, tbmin.null)
+```
+
+
+# Model Set 1, Model 1, TbMin: Post-hoc testing and lsmeans() for differences between main effects and interaction 
+```{r}
+library(emmeans)
+library(interactions)
+
+# Main seasonal contrast 
+# IMPORTANT: with an interaction, "season effect" depends on TaMin.
+# By default, emmeans evaluates at mean(TaMin) unless you tell it otherwise; so we specify median here 
+
+emm_season_at_meanTa <- emmeans(tbmin.final, ~ season)  # at mean(tamin)
+pairs(emm_season_at_meanTa, adjust = "tukey")
+emm_season_at_meanTa
+# NOTE: THESE WERE CALCULATED USING MEAN TAMIN, SO SPECIFY THIS IN TEXT; ELSE, USE MEDIAN-CENTERED
+
+# This is consistent w/ what we know from descriptive stats and prelim plots 
+
+# BUT, note that because there's an interaction in the final model, there is no single “effect of season.”
+# This is because the difference between spring and winter depends on TaMin
+# e.g. on cold nights, seasonal difference may be large; on warm nights, it may shrink or disappear
+# If you want the seasonal difference at specific biologically-relevant TaMin values:
+
+ta_vals <- quantile(tbmin_nm$tamin, probs=c(0.1, 0.5, 0.9), na.rm=TRUE)
+# This computes the 10th, 50th (median), and 90th percentiles of observed nightly minimum ambient temperature in NM.
+
+ta_median <- median(tbmin_nm$tamin, na.rm=TRUE)
+ta_vals_c <- ta_vals - ta_median
+
+ta_vals
+ta_vals_c
+
+# report values from ta_vals
+# 10% = cold nights = estimated -3.4C
+# 50% = "typical" nights = estimated 0.1C
+# 90% = warmer nights = estimated 6.7C
+
+emm_season_at_ta <- emmeans(tbmin.final, ~ season | tamin_c, at=list(tamin_c=as.numeric(ta_vals_c)))
+emm_season_at_ta
+# We want ta_vals_c here because this corresponds to the modeled values 
+
+season_contrasts <- pairs(emm_season_at_ta)
+summary(season_contrasts)
+# tamin_c = -3.47:
+#  contrast        estimate    SE   df t.ratio p.value
+#  spring - winter    4.390 0.659 3.93   6.662  0.0028
+# 
+# tamin_c =  0.00:
+#  contrast        estimate    SE   df t.ratio p.value
+#  spring - winter    3.198 0.576 2.30   5.554  0.0225
+# 
+# tamin_c =  6.59:
+#  contrast        estimate    SE   df t.ratio p.value
+#  spring - winter    0.934 0.683 4.48   1.368  0.2358
+
+
+# Pairwise season difference at each Ta value (this contains p-values)
+season_contrasts <- pairs(emm_season_at_ta, adjust = "tukey")
+summary(season_contrasts) # Print the p-values (and estimates, SE, df, etc.)
+
+# tamin_c = -3.47:
+#  contrast        estimate    SE   df t.ratio p.value
+#  spring - winter    4.390 0.659 3.93   6.662  0.0028
+# 
+# tamin_c =  0.00:
+#  contrast        estimate    SE   df t.ratio p.value
+#  spring - winter    3.198 0.576 2.30   5.554  0.0225
+# 
+# tamin_c =  6.59:
+#  contrast        estimate    SE   df t.ratio p.value
+#  spring - winter    0.934 0.683 4.48   1.368  0.2358
+
+# Make this into a dataframe: 
+season_contrasts_df <- as.data.frame(summary(season_contrasts)) %>%
+  mutate(
+    tamin=as.numeric(ta_vals),
+    p_label=paste0("p = ", signif(p.value, 3))) %>%
+  dplyr::select(tamin, tamin_c, contrast, estimate, SE, df, t.ratio, p.value, p_label)
+season_contrasts_df
+# p-label might be useful for plotting - it's a wrangled version of p-value
+# tamin_c documents where the centered model was evaluated
+# tamin gives corresponding real-world temperature 
+# we want to report tamin, not tamin_c
+
+
+#######
+
+# Compare slopes (TaMin effect) between seasons (simple slopes)
+# Does TbMin respond differently to TaMin in spring versus winter?
+# This is not the same as asking whether spring and winter differ at a given TaMin.
+trend_by_season <- emtrends(tbmin.final, ~ season, var = "tamin_c"); trend_by_season # Estimate the TaMin slope within each season
+# These slopes come directly from the fitted interaction model.
+# formal hypothesis test that the TaMin slope in spring equals the TaMin slope in winter.
+
+# test whether the TaMin slope differs between seasons
+# formal hypothesis test: H0, slopes aren't different; H1 = slopes are different
+pairs(trend_by_season)  
+
+# What this means:
+# Strong statistical significance here (p = 0.0005) tells us that season modifies thermal sensitivity
+# This test is mathematically equivalent to testing the interaction term in the model — but much easier to interpret biologically.
+
+# Now estimate confidence intervals for the seasonal slopes we just estimated
+confint(trend_by_season)
+
+# Spring: Shallow slope, CI overlaps zero; indicates TbMin relatively buffered against ambient temp
+# Winter, steeper slope, CI does not overlap zero, suggesting that TbMin tracks TaMin strongly in winter
+
+######
+
+# Interaction plot
+# If fitted lines look shifted vs points, that's often because: predictions are population-level (random effects set to 0) 
+# and/or other covariates are held at reference values
+# Here, only random intercepts exist, so the "cloud" includes indiv offsets.
+interact_plot(tbmin.final, pred = tamin_c, modx = season, plot.points = TRUE, jitter = 0.15, interval = TRUE,
+              x.label = "Median-centered TaMin (°C)",
+              y.label = "TbMin (°C)",
+              main.title = "TbMin vs TaMin by season (NM roadrunners)",
+              legend.main = "Season")
+
+# Optional diagnostic for curvature (still descriptive, not a formal test):
+interact_plot(tbmin.final, pred = tamin_c, modx = season, plot.points = TRUE,
+              jitter = 0.10,
+              interval = TRUE,
+              linearity.check = TRUE)
+# Confirms that linear fit is good for our data 
+```
+
+
+# Model Set 1, Model 1, TbMin: Model comparison tables (Tables 1-2 in paper)
+```{r}
+# Model selection based on AIC (includes # parameters (k), AICc, deltaAIC, and weights)
+# Before doing this, need to re-run models w/ ML instead of REML for model comparison
+tbmin_null_modsel_tbmin  <- lmer(tbmin ~ 1 + (1|indivID), data = tbmin_nm, REML = FALSE)
+tbmin_final_modsel_tbmin <- lmer(tbmin ~ tamin_c*season + (1|indivID), data = tbmin_nm, REML = FALSE)
+cand_models_tbmin <- list(tbmin.final = tbmin_final_modsel_tbmin, tbmin.null  = tbmin_null_modsel_tbmin)
+
+# Table 1: Compare model sets, produce model output
+ms_tbmin <- MuMIn::model.sel(cand_models_tbmin, rank = "AICc")
+
+table1_modsel_tbmin <- data.frame(
+  model     = rownames(ms_tbmin),
+  K         = ms_tbmin$df,
+  Wi        = round(ms_tbmin$weight, 2),
+  AICc      = round(ms_tbmin$AICc, 2),
+  deltaAICc = round(ms_tbmin$delta, 2),
+  row.names = NULL,
+  check.names = FALSE
+)
+
+# Rank by deltaAICc (ascending)
+table1_modsel_tbmin <- table1_modsel_tbmin[order(table1_modsel_tbmin$deltaAICc), ]; print(table1_modsel_tbmin)
+
+write.csv(table1_modsel_tbmin, "Table1_TbMin_ModelSelection_AICc_2025-12-30.csv", row.names = FALSE)
+
+# Identify top model (this should match what we have above)
+top_model_name_tbmin <- table1_modsel_tbmin$model[1]
+top_model_tbmin      <- cand_models_tbmin[[top_model_name_tbmin]]
+
+## TABLE 2: Coefficients from top model (beta, SE, 95% CI; 2 decimals)
+# NOTE: These aren't model-averaged because we aren't doing model comparison; just reported betas from final & null models
+beta_tbmin <- fixef(top_model_tbmin)
+se_tbmin   <- sqrt(diag(vcov(top_model_tbmin)))
+
+z_vals_tbmin <- beta_tbmin / se_tbmin
+p_vals_tbmin <- 2 * (1 - pnorm(abs(z_vals_tbmin)))
+
+sig_tbmin <- ifelse(p_vals_tbmin < 0.001, "***",
+                    ifelse(p_vals_tbmin < 0.01,  "**",
+                           ifelse(p_vals_tbmin < 0.05, "*", "")))
+
+z <- qnorm(0.975)
+lcl_tbmin <- beta_tbmin - z * se_tbmin
+ucl_tbmin <- beta_tbmin + z * se_tbmin
+
+table2_topcoef_tbmin <- data.frame(
+  top_model = top_model_name_tbmin,
+  parameter = names(beta_tbmin),
+  beta      = round(unname(beta_tbmin), 2),
+  SE        = round(unname(se_tbmin), 2),
+  LCL       = round(unname(lcl_tbmin), 2),
+  UCL       = round(unname(ucl_tbmin), 2),
+  p_value   = round(unname(p_vals_tbmin), 3),
+  sig       = sig_tbmin,
+  row.names = NULL,
+  check.names = FALSE
+)
+table2_topcoef_tbmin
+
+write.csv(table2_topcoef_tbmin, paste0("Table2_TbMin_TopModelCoefficients_2025-12-30", top_model_name_tbmin, ".csv"), row.names = FALSE)
+```
+
+
+########
+
+
+# MODEL 2: TBMAX  
+
+# Model 2: Fit model and assess fit 
+Data normally-distributed, determined by examining qqplots, so lmer() is ok. Distribution shape isn't perfect, but histogram and qqPlots look ok. I specify family=gaussian in models because data come from a continuous probability distribution (if discrete, family would be poisson). 
+```{r}
+# Fit full model 
+tbmax.full <- lmer(tbmax ~ tamax_c*season + (1|indivID), data=tbmax_nm) 
+summary(tbmax.full)
+Anova(tbmax.full, type=3)
+round(AIC(tbmax.full), 3) # 141.381
+# Nothing significant
+
+# Note: what appears to throw this off is the tbmax variable, caused by many similar values in similar places
+# this seems to be because individual RRs have relatively stable TbMaxes that vary little, and because among RRs, tbmax
+# is relatively stable (e.g. ranges from ~40-42 degrees)
+# This causes the data to look weird with many striated "levels" of repeated values
+# log transformation doesn't help (but also doesn't seem like the right transformation)
+# glmer models specifying non-Gaussian families also don't improve fit at all
+# This persists even when examining only NM data (i.e., w/out CA outliers) 
+
+# Check assumptions w/ diagnostic plots (lm_diag_plots function doesn't work w/ S4 class)
+# See good diagnostics interpretation description on pg. 292 of Discovering Statistics in R
+
+# RESIDUALS 
+plot(tbmax.full) # some weird patterning of residuals
+
+hist((resid(tbmax.full) - mean(resid(tbmax.full))) / sd(resid(tbmax.full)), freq = FALSE); curve(dnorm, add = TRUE)
+# Check distribution with normal curve overlaid 
+plot(resid(tbmax.full))
+# Resid plots: No more than ~5% of cases should have abs values above 2; no more than ~1% should have abs values above 2.5
+# Any absolute value above 3 is an outlier 
+# Residuals look ok
+
+# QQPLOT 
+qqnorm(resid(tbmax.full))
+qqline(resid(tbmax.full))  # This look *ok*
+
+# COOK'S D
+plot(cooks.distance(tbmax.full)) # Any value above Cook's D of 1.0 is a highly influential value
+# things look good 
+
+# LEVERAGE 
+plot(hatvalues(tbmax.full)) # this shows you leverage 
+# This is driven by 4 really strong leverage values 
+
+# Variance explained by random effect of +(1|indivID): 
+tbmax.full.re.var <- (0.09768 / (0.09768 + 0.22045)); tbmax.full.re.var # 30.7% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+
+#######
+
+
+# REDUCE MODEL 
+
+# Nothing in the full model is significant; drop interaction first, 
+# then proceed with main effects by highest p-value first, looking at AIC at each step
+
+tbmax.red <- update(tbmax.full, ~ . - tamax_c:season) # Drop non-significant interaction first
+summary(tbmax.red)
+Anova(tbmax.red, type=3) # tamax now significant
+round(AIC(tbmax.red), 3) # 134.932
+
+tbmax.red <- update(tbmax.red, ~ . - season) # Drop next most non-significant term of tamax
+summary(tbmax.red)
+Anova(tbmax.red, type=3)
+round(AIC(tbmax.red), 3) # 132.97
+
+# AIC goes down, but tamax loses significace
+
+# Are the full and reduced models significantly different? 
+# If non-sig p-value, the two models are not significantly different
+anova(tbmax.full, tbmax.red)  # In this case, the two models are not sig diff
+# Full model and reduced model aren't significantly different
+# But this doesn't mean that reduced model isn't better fit 
+# plus, tbmax.red fits marginally better in plot diagnostics
+
+#######
+
+# Final model 
+tbmax.final <- tbmax.red
+summary(tbmax.final)
+Anova(tbmax.final, type=3)
+round(AIC(tbmax.final), 3) # 132.97
+
+# Variance explained by random effect of +(1|indivID) in FINAL model:
+tbmax.final.re.var <- (0.07569 / (0.07569 + 0.21986)); tbmax.final.re.var # 25.6% of variance in model explained by indivID
+
+# Examine variance-covariance matrix 
+# Variance (aka how much a single variable varies; aka spread) on the diagonal 
+# Covariance (how changes in one variable are associated with changes in a second variable) on off diagonals
+# High covariance (>0.8) between two predictors suggests multicollinearity; best suggestion is to drop one variable
+# High correlation betwen a predictor and the intercept isn't a big deal
+vcov(tbmax.final) # Looks great, nothing strongly correlated 
+
+#######
+
+# Fit null model 
+tbmax.null <- lmer(tbmax ~ 1 + (1|indivID), data=tbmax_nm) 
+summary(tbmax.null)
+Anova(tbmax.null, type=3)
+round(AIC(tbmax.null), 3) # 127.878
+
+#######
+
+# Compare null and full models
+# Note: this comparison automatically refits models with REML=FALSE (aka no ML), so comparison is ok
+tbmax.comparison <- anova(tbmax.final, tbmax.null); tbmax.comparison
+# These two models are *almost* significantly different; full fits better than null 
+
+# Compare null and full AIC scores
+AIC(tbmax.final, tbmax.null) # tbmax.final is better than null
+# Whoah, be careful here - calculations of AIC are different here than with anova() above 
+
+#######
+
+# CALCULATE R^2 
+# R(m)2 = the proportion of variance explained by fixed predictors 
+# Rsq value for 'model' is total R^2 for model; values for each predictor provide variance estimations for fixed effects
+tbmax.final.r2 <- r2beta(tbmax.final, method = 'nsj'); tbmax.final.r2 # Method = Nakagawa & Schielzeth (2013) approach
+
+# Check the result with MuMIn's r.squaredGLMM to validate 
+tbmax.final.r2.mumin <- MuMIn::r.squaredGLMM(tbmax.final); tbmax.final.r2.mumin # use R2m value for marginal R^2
+
+# Check that r2beta and r.squaredGLMM estimates are equivalent; if TRUE = good
+all.equal(tbmax.final.r2[1,'Rsq'],as.numeric(tbmax.final.r2.mumin[1]), tolerance = 1e-3)
+
+# R^2 estimatations are consistent; R^2 for final model is 0.06097279
+
+# Now get table ranked by deltaAICC with relevant model parameters
+model.sel(tbmax.final, tbmax.full, tbmax.null)
+```
+
+
+# Model Set 1, Model 2, TbMax: Post-hoc testing and lsmeans() for differences between main effects and interaction 
+```{r}
+# Because our top model includes only the main effect of tamax, there aren't many contrasts we can make. 
+# i.e., no seasonal differences, to compare, etc. 
+# So posthoc testing is essentially null 
+
+# Not a posthoc test, per se, but let's plot Tamax colored by individual to try to understand whether indiv-specific patterns are driving results:
+
+ggplot(tbmax_nm, aes(x = tamax, y = tbmax, color = indivID)) +
+  geom_point(size = 3, alpha = 0.8) +
+  labs(x = expression(~italic(T)[a]~"Maximum (°C)"),
+    y = expression(~italic(T)[b]~"Maximum (°C)"),
+    color = "Individual") +
+  theme_classic() +
+  theme(axis.text  = element_text(size = 11), axis.title = element_text(size = 14), 
+  legend.title = element_text(size = 12), legend.text  = element_text(size = 10)
+  )
+# Individuals so somewhat appear to have individual TbMax set points
+```
+
+
+# Model Set 1, Model 1, TbMax: Model comparison tables (Tables 1-2 in paper)
+```{r}
+# Model selection based on AIC (includes # parameters (k), AICc, deltaAIC, and weights)
+# Before doing this, need to re-run models w/ ML instead of REML for model comparison
+tbmax_null_modsel_tbmax  <- lmer(tbmax ~ 1 + (1|indivID), data = tbmax_nm, REML = FALSE)
+tbmax_full_modsel_tbmax <- lmer(tbmax ~ tamax_c*season + (1|indivID), data = tbmax_nm, REML = FALSE)
+tbmax_final_modsel_tbmax <- lmer(tbmax ~ tamax + (1|indivID), data = tbmax_nm, REML = FALSE)
+cand_models_tbmax <- list(tbmax.final = tbmax_final_modsel_tbmax, tbmax.null  = tbmax_null_modsel_tbmax, tbmax.full = tbmax_full_modsel_tbmax)
+
+# Table 1: Compare model sets, produce model output
+ms_tbmax <- MuMIn::model.sel(cand_models_tbmax, rank = "AICc")
+
+table1_modsel_tbmax <- data.frame(
+  model     = rownames(ms_tbmax),
+  K         = ms_tbmax$df,
+  Wi        = round(ms_tbmax$weight, 2),
+  AICc      = round(ms_tbmax$AICc, 2),
+  deltaAICc = round(ms_tbmax$delta, 2),
+  row.names = NULL,
+  check.names = FALSE
+)
+
+# Rank by deltaAICc (ascending)
+table1_modsel_tbmax <- table1_modsel_tbmax[order(table1_modsel_tbmax$deltaAICc), ]; print(table1_modsel_tbmax)
+
+write.csv(table1_modsel_tbmax, "Table1_tbmax_ModelSelection_AICc_2025-12-30.csv", row.names = FALSE)
+
+# Identify top model (this should match what we have above)
+top_model_name_tbmax <- table1_modsel_tbmax$model[1]
+top_model_tbmax      <- cand_models_tbmax[[top_model_name_tbmax]]
+
+## TABLE 2: Coefficients from top model (beta, SE, 95% CI; 2 decimals)
+# NOTE: These aren't model-averaged because we aren't doing model comparison; just reported betas from final & null models
+beta_tbmax <- fixef(top_model_tbmax)
+se_tbmax   <- sqrt(diag(vcov(top_model_tbmax)))
+
+z_vals_tbmax <- beta_tbmax / se_tbmax
+p_vals_tbmax <- 2 * (1 - pnorm(abs(z_vals_tbmax)))
+
+sig_tbmax <- ifelse(p_vals_tbmax < 0.001, "***",
+                    ifelse(p_vals_tbmax < 0.01,  "**",
+                           ifelse(p_vals_tbmax < 0.05, "*", "")))
+
+z <- qnorm(0.975)
+lcl_tbmax <- beta_tbmax - z * se_tbmax
+ucl_tbmax <- beta_tbmax + z * se_tbmax
+
+table2_topcoef_tbmax <- data.frame(
+  top_model = top_model_name_tbmax,
+  parameter = names(beta_tbmax),
+  beta      = round(unname(beta_tbmax), 2),
+  SE        = round(unname(se_tbmax), 2),
+  LCL       = round(unname(lcl_tbmax), 2),
+  UCL       = round(unname(ucl_tbmax), 2),
+  p_value   = round(unname(p_vals_tbmax), 3),
+  sig       = sig_tbmax,
+  row.names = NULL,
+  check.names = FALSE
+)
+table2_topcoef_tbmax
+
+write.csv(table2_topcoef_tbmax, paste0("Table2_tbmax_TopModelCoefficients_2025-12-30", top_model_name_tbmax, ".csv"), row.names = FALSE)
+```
+
+
+######
+
+
+# MODEL SET 1, MODEL 3: TBFLUX
+
+# Model Set 1, Model 3, TbFlux: Fit model and assess fit 
+Data normally-distributed, determined by examining qqplots, so lmer() is ok. Distribution shape isn't perfect, but histogram and qqPlots look ok. I specify family=gaussian in models because data come from a continuous probability distribution (if discrete, family would be poisson). 
+```{r}
+# Fit full model 
+tbflux.full <- lmer(tbflux ~ taflux_c*season + (1|indivID), data=tbflux_nm) 
+summary(tbflux.full)
+Anova(tbflux.full, type=3)
+round(AIC(tbflux.full), 3) # 314.856
+
+# Check assumptions w/ diagnostic plots (lm_diag_plots function doesn't work w/ S4 class)
+# See good diagnostics interpretation description on pg. 292 of Discovering Statistics in R
+
+# RESIDUALS 
+plot(tbflux.full) # fine (esp after seeing histogram)
+
+hist((resid(tbflux.full) - mean(resid(tbflux.full))) / sd(resid(tbflux.full)), freq = FALSE); curve(dnorm, add = TRUE)
+# Check distribution with normal curve overlaid 
+plot(resid(tbflux.full))
+# Resid plots: No more than ~5% of cases should have abs values above 2; no more than ~1% should have abs values above 2.5
+# Any absolute value above 3 is an outlier 
+# BASED ON THIS: 2 outlier values, and these are reflected in high Cook's D/leverage plots. But if we drop we lose CA. 
+
+# QQPLOT 
+qqnorm(resid(tbflux.full))
+qqline(resid(tbflux.full))  # Some points off at the tails, but nothing crazy suspect
+
+# COOK'S D
+plot(cooks.distance(tbflux.full)) # Any value above Cook's D of 1.0 is a highly influential value
+# things look good 
+
+# LEVERAGE 
+plot(hatvalues(tbflux.full)) # this shows you leverage 
+
+# Variance explained by random effect of +(1|indivID): 
+tbflux.final.re.var <- (0.2295 / (0.2295 + 2.0332))*100; tbflux.final.re.var # 10.14% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+
+#######
+
+# REDUCE MODEL 
+
+# Interaction of taflux*season is significant, so model cannot be further reduced. Leaving the below older code.
+
+# Begin by dropping least significant terms and re-running to assess at every step.  
+# Drop interaction first; not sig and slopes are also relatively equal 
+# tbflux.red <- update(tbflux.full, ~ . - taflux:season) # Drop non-significant term of season 
+# summary(tbflux.red)
+# Anova(tbflux.red, type=3) # season now super significant
+# round(AICc(tbflux.red), 3) # 316.405
+
+# tbflux.red <- update(tbflux.red, ~ . - taflux) # Drop non-significant term of taflux
+# summary(tbflux.red)
+# Anova(tbflux.red, type=3)
+# round(AICc(tbflux.red), 3) # 311.693
+
+# can't reduce further because interaction is significant
+
+
+#######
+
+# Final model 
+tbflux.final <- tbflux.full
+summary(tbflux.final)
+Anova(tbflux.final, type=3)
+round(AICc(tbflux.final), 3) # 315.961
+
+# Are the full and reduced models significantly different? 
+# If non-sig p-value, the two models are not significantly different
+#anova(tbflux.final, tbflux.full)  # Not sig diff 
+
+# Variance explained by random effect of +(1|indivID) in final model: 
+tbflux.final.re.var <- (0.2295 / (0.2295 + 2.0332))*100; tbflux.final.re.var # 10.14% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+
+# Examine variance-covariance matrix
+# Variance (aka how much a single variable varies; aka spread) on the diagonal 
+# Covariance (how changes in one variable are associated with changes in a second variable) on off diagonals
+# High covariance (>0.8) between two predictors suggests multicollinearity; best suggestion is to drop one variable
+# High correlation betwen a predictor and the intercept isn't a big deal
+vcov(tbflux.final) 
+# Huh, some high correlations between state and winter (is this due to the fact that there isn't CA winter sampling?)
+
+#######
+
+# Fit null model 
+tbflux.null <- lmer(tbflux ~ 1 + (1|indivID), data=tbflux_nm) 
+summary(tbflux.null)
+Anova(tbflux.null, type=3)
+round(AICc(tbflux.null), 3) # 318.64
+
+#######
+
+# Compare null and full models
+# Note: this comparison automatically refits models with REML=FALSE (aka no ML), so comparison is ok
+tbflux.comparison <- anova(tbflux.full, tbflux.null); tbflux.comparison
+# These two models are significantly different; full fits better than null 
+
+# Compare null and full AIC scores
+AIC(tbflux.full, tbflux.null) # tbflux.final is better than null
+
+#######
+
+# CALCULATE R^2 
+# R(m)2 = the proportion of variance explained by fixed predictors 
+# Rsq value for 'model' is total R^2 for model; values for each predictor provide variance estimations for fixed effects
+tbflux.final.r2 <- r2beta(tbflux.final, method = 'nsj'); tbflux.final.r2 # Method = Nakagawa & Schielzeth (2013) approach
+
+# Check the result with MuMIn's r.squaredGLMM to validate 
+tbflux.final.r2.mumin <- MuMIn::r.squaredGLMM(tbflux.final); tbflux.final.r2.mumin # use R2m value for marginal R^2
+
+# Check that r2beta and r.squaredGLMM estimates are equivalent; if TRUE = good
+all.equal(tbflux.final.r2[1,'Rsq'],as.numeric(tbflux.final.r2.mumin[1]), tolerance = 1e-3)
+
+# R^2 estimatations are consistent; R^2 for final model is (0.5672614) 56.7%
+
+# Now get table ranked by deltaAICC with relevant model parameters
+model.sel(tbflux.final, tbflux.full, tbflux.null)
+# Note that this is MuMin probably w/REML - we report AICmodavg and with ML from below
+```
+
+
+# Model Set 1, Model 3, TbFlux: Post-hoc testing and lsmeans() for differences between main effects and interaction 
+```{r}
+library(emmeans)
+
+# This is a bit messy because I tried a bunch of different stuff 
+# Look at slopes by season to see if they differ
+slopes_tbflux <- emtrends(tbflux.final, ~ season, var = "taflux_c")
+summary(slopes_tbflux, infer = c(TRUE, TRUE))   # slope, SE, CI, p within each season
+pairs(slopes_tbflux)                             # winter slope - spring slope (the interaction)
+
+# Winter slope is steeper, meaning that TbFlux responds more strongly to ambient variability in winter.
+
+
+# Seasonal differences in realistic Taflux values
+# pick 10/50/90% on the original scale
+ta_vals_tbflux <- as.numeric(quantile(tbflux_nm$taflux, probs = c(0.1, 0.5, 0.9), na.rm = TRUE)); ta_vals_tbflux
+names(ta_vals_tbflux) <- c("lowflux_10", "medianflux_50", "highflux_90")
+
+# convert those to centered scale (must match your centering constant)
+center_val_tbflux <- median(tbflux_nm$taflux, na.rm = TRUE); center_val_tbflux
+ta_vals_tbflux_c  <- ta_vals_tbflux - center_val_tbflux; ta_vals_tbflux_c
+
+emm_tbflux <- emmeans(tbflux.final, ~ season | taflux_c,
+                      at=list(taflux_c=ta_vals_tbflux_c))
+season_diff_tbflux <- pairs(emm_tbflux)
+summary(season_diff_tbflux, infer=c(TRUE, TRUE))
+
+# What this tells me: winter–spring difference in TbFlux on cold vs typical vs warm nights (with CI).
+
+
+# predicted lines by season across observed TaFlux (original scale)
+pred_df <- expand.grid(
+  taflux = seq(min(tbflux_nm$taflux, na.rm=TRUE),
+               max(tbflux_nm$taflux, na.rm=TRUE),
+               length.out = 200),
+  season = levels(tbflux_nm$season))
+pred_df$taflux_c <- pred_df$taflux - center_val_tbflux
+pred_df$fit <- predict(tbflux.final, newdata = pred_df, re.form = NA)  # fixed effects only
+ggplot(tbflux_nm, aes(x = taflux, y = tbflux, color = season)) +
+  geom_point(alpha = 0.6) +
+  geom_line(data = pred_df, aes(x = taflux, y = fit, color = season), linewidth = 1) +
+  theme_classic() +
+  labs(x = "Ambient thermal flux (TaFlux, °C)", y = "Body temperature flux (TbFlux, °C)")
+
+
+# Is interaction driven by influential points?
+library(lme4)
+
+# centered model (use REML=TRUE for inference; same conclusion for interaction)
+tbflux.final_c <- lmer(tbflux ~ taflux_c * season + (1|indivID), data = tbflux_nm, REML = TRUE)
+
+# helper to safely grab the interaction term name (case varies)
+get_int <- function(m) {
+  nm <- names(fixef(m))
+  int_name <- nm[grepl("taflux_c:season", nm)]
+  if (length(int_name) != 1) return(NA_real_)
+  unname(fixef(m)[int_name])
+}
+
+get_int_p <- function(m) {
+  a <- car::Anova(m, type = 3)
+  rn <- rownames(a)
+  int_row <- rn[grepl("taflux_c:season", rn)]
+  if (length(int_row) != 1) return(NA_real_)
+  a[int_row, "Pr(>Chisq)"]
+}
+
+ids <- sort(unique(tbflux_nm$indivID))
+
+loo <- do.call(rbind, lapply(ids, function(id) {
+  dat <- subset(tbflux_nm, indivID != id)
+  m <- lmer(tbflux ~ taflux_c * season + (1|indivID), data = dat, REML = TRUE)
+
+  data.frame(
+    left_out = id,
+    is_singular = lme4::isSingular(m, tol = 1e-4),
+    int_beta = get_int(m),
+    int_p    = get_int_p(m),
+    stringsAsFactors = FALSE)
+}))
+
+loo
+
+library(influence.ME)
+
+infl <- influence(tbflux.final_c, group = "indivID")
+cd <- cooks.distance(infl)  # numeric vector named by group
+print(cd)
+
+plot(cd, ylab = "Cook's distance (by indivID)", xlab = "indivID")
+abline(h = 1, lty = 2)
+
+# Plot interaction per bird
+ggplot(tbflux_nm, aes(x = taflux, y = tbflux, color = season)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm", se = FALSE) +
+  facet_wrap(~ indivID) +
+  theme_classic()
+
+# Refit without interaction to see if conclusions change
+m_lm <- lm(tbflux ~ taflux_c * season, data = tbflux_nm)
+summary(m_lm)
+# Conclusions are the same
+# So biological interpretation is stable; the mixed model is just struggling to estimate random variance with N=4
+
+# Report the interaction using estimated slopes by season, not just the interaction p-value
+slopes <- emtrends(tbflux.final_c, ~ season, var = "taflux_c")
+summary(slopes, infer = c(TRUE, TRUE))
+pairs(slopes)
+
+```
+
+
+# Model Set 1, Model 3, tbflux: Model comparison tables (Tables 1-2 in paper)
+```{r}
+# Model selection based on AIC (includes # parameters (k), AICc, deltaAIC, and weights)
+# Before doing this, need to re-run models w/ ML instead of REML for model comparison
+tbflux_null_modsel_tbflux  <- lmer(tbflux ~ 1 + (1|indivID), data = tbflux_nm, REML = FALSE)
+tbflux_full_modsel_tbflux <- lmer(tbflux ~ taflux_c*season + (1|indivID), data = tbflux_nm, REML = FALSE)
+#tbflux_final_modsel_tbflux <- lmer(tbflux ~ taflux + (1|indivID), data = tbflux_nm, REML = FALSE)
+cand_models_tbflux <- list(tbflux.null  = tbflux_null_modsel_tbflux, tbflux.full = tbflux_full_modsel_tbflux)
+
+# Table 1: Compare model sets, produce model output
+ms_tbflux <- MuMIn::model.sel(cand_models_tbflux, rank = "AICc")
+
+table1_modsel_tbflux <- data.frame(
+  model     = rownames(ms_tbflux),
+  K         = ms_tbflux$df,
+  Wi        = round(ms_tbflux$weight, 2),
+  AICc      = round(ms_tbflux$AICc, 2),
+  deltaAICc = round(ms_tbflux$delta, 2),
+  row.names = NULL,
+  check.names = FALSE
+)
+
+# Rank by deltaAICc (ascending)
+table1_modsel_tbflux <- table1_modsel_tbflux[order(table1_modsel_tbflux$deltaAICc), ]
+print(table1_modsel_tbflux)
+
+write.csv(table1_modsel_tbflux, "Table1_tbflux_ModelSelection_AICc_2025-12-30.csv", row.names = FALSE)
+
+# Identify top model (this should match what we have above)
+top_model_name_tbflux <- table1_modsel_tbflux$model[1]
+top_model_tbflux      <- cand_models_tbflux[[top_model_name_tbflux]]
+
+## TABLE 2: Coefficients from top model (beta, SE, 95% CI; 2 decimals)
+# NOTE: These aren't model-averaged because we aren't doing model comparison; just reported betas from final & null models
+beta_tbflux <- fixef(top_model_tbflux)
+se_tbflux   <- sqrt(diag(vcov(top_model_tbflux)))
+
+z_vals_tbflux <- beta_tbflux / se_tbflux
+p_vals_tbflux <- 2 * (1 - pnorm(abs(z_vals_tbflux)))
+
+sig_tbflux <- ifelse(p_vals_tbflux < 0.001, "***",
+                    ifelse(p_vals_tbflux < 0.01,  "**",
+                           ifelse(p_vals_tbflux < 0.05, "*", "")))
+
+z <- qnorm(0.975)
+lcl_tbflux <- beta_tbflux - z * se_tbflux
+ucl_tbflux <- beta_tbflux + z * se_tbflux
+
+table2_topcoef_tbflux <- data.frame(
+  top_model = top_model_name_tbflux,
+  parameter = names(beta_tbflux),
+  beta      = round(unname(beta_tbflux), 2),
+  SE        = round(unname(se_tbflux), 2),
+  LCL       = round(unname(lcl_tbflux), 2),
+  UCL       = round(unname(ucl_tbflux), 2),
+  p_value   = round(unname(p_vals_tbflux), 3),
+  sig       = sig_tbflux,
+  row.names = NULL,
+  check.names = FALSE
+)
+table2_topcoef_tbflux
+
+write.csv(table2_topcoef_tbflux, paste0("Table2_tbflux_TopModelCoefficients_2025-12-30", top_model_name_tbflux, ".csv"), row.names = FALSE)
+```
+
+
+# COMBINE ALL MODEL SELECTION TABLES FOR TABLE 2 OF MANUSCRIPT  
+```{R}
+# table2.allmod <- rbind(m1.modsel, m2.modsel, m3.modsel); table2.allmod
+# write.csv(table2.allmod, "Table2_AllModels_Comparison.csv")
+# 
+# table3.allcoef <- rbind(tbmin.final.coef, tbmax.final.coef, tbflux.final.coef); table3.allcoef
+# write.csv(table3.allcoef, "Table3_AllFinalModelsCoefficients.csv")
+```
+
+
+
+###### MODEL SET 2: GEOGRAPHIC DIFFS ########
+In this next model set, we want to compare geographic and any sex differences among spring roadrunners from CA and NM. 
+
+# Model Set 2, Model 1, TbMin: Fit model and assess fit 
+```{r}
+# Fit full model 
+tbmin.geog.full <- lmer(tbmin ~ tamin_c + state + sex + (1|indivID), data=tbmin_spring) 
+summary(tbmin.geog.full)
+Anova(tbmin.geog.full, type=3)
+round(AIC(tbmin.geog.full), 3) # 144.124
+
+# Check assumptions w/ diagnostic plots (lm_diag_plots function doesn't work w/ S4 class)
+# See good diagnostics interpretation description on pg. 292 of Discovering Statistics in R
+
+# DIAGNOSTICS
+# Residuals vs. fitted values 
+plot(tbmin.geog.full) # looks alright, no patterns evident 
+
+hist((resid(tbmin.geog.full) - mean(resid(tbmin.geog.full))) / sd(resid(tbmin.geog.full)), freq = FALSE); curve(dnorm, add = TRUE)
+# Check distribution with normal curve overlaid 
+plot(resid(tbmin.geog.full))
+# Resid plots: No more than ~5% of cases should have abs values above 2; no more than ~1% should have abs values above 2.5
+# Any absolute value above 3 is an outlier 
+
+# QQPLOT 
+qqnorm(resid(tbmin.geog.full))
+qqline(resid(tbmin.geog.full))  # Some points off at the tails, but nothing crazy suspect
+
+# COOK'S D
+plot(cooks.distance(tbmin.geog.full)) # Any value above Cook's D of 1.0 is a highly influential value
+# things look good 
+
+# LEVERAGE 
+plot(hatvalues(tbmin.geog.full)) # this shows you leverage 
+
+# Variance explained by random effect of +(1|indivID): 
+tbmin.geog.full.var <- (0.3187 / (0.3187 + 1.3218)); tbmin.geog.full.var # 19.4% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+# 0.19427
+
+#######
+
+# REDUCE MODEL 
+
+# Begin by dropping least significant terms and re-running to assess at every step.  
+# Drop interaction first; not sig and slopes are also relatively equal 
+tbmin.geog.red <- update(tbmin.geog.full, ~ . - sex) # Drop non-significant term of taflux
+summary(tbmin.geog.red)
+tbmin.geog.red.stable <- tbmin.geog.red # this is explicitly for post-hoc testing below
+Anova(tbmin.geog.red, type=3) # state now significant
+round(AICc(tbmin.geog.red), 3) # 144.756
+
+tbmin.geog.red <- update(tbmin.geog.red, ~ . - tamin_c) # Drop non-significant term of tamin
+summary(tbmin.geog.red)
+Anova(tbmin.geog.red, type=3)
+round(AICc(tbmin.geog.red), 3) # 138.912
+
+
+#######
+
+# Final model 
+tbmin.geog.final <- tbmin.geog.red
+summary(tbmin.geog.final)
+Anova(tbmin.geog.final, type=2)
+round(AIC(tbmin.geog.final), 3) # 137.831
+# When to use sums of squares types: Use Type I only when there is a serious theoretical reason for it, 
+# Use Type II when there is no interaction, use Type III when there is interaction.
+
+# Examine variance-covariance matrix
+vcov(tbmin.geog.final) # Nothing highly correlated; looks ok
+
+# Variance explained by random effect of +(1|indivID): 
+tbmin.geog.final.var <- (0.0814 / (0.0814 + 1.3060)); tbmin.geog.final.var # 5.7% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+
+#######
+
+# Fit null model 
+tbmin.geog.null <- lmer(tbmin ~ 1 + (1|indivID), data=tbmin_spring) 
+summary(tbmin.geog.null)
+Anova(tbmin.geog.null, type=3)
+round(AIC(tbmin.geog.null), 3) # 143.617
+
+#######
+
+# Compare null and final models 
+# Note: anova() automatically refits models with REML=FALSE (i.e., ML), so comparison is ok
+tbmin.comparison <- anova(tbmin.geog.final, tbmin.geog.null); tbmin.comparison
+# These two models are significantly different; final fits significantly better than null 
+
+# Compare null and full AIC scores
+AIC(tbmin.geog.final, tbmin.geog.full, tbmin.geog.null) # tbmin.final is better than null
+
+#######
+
+# CALCULATE R^2 
+tbmin.geog.final.r2.mumin <- MuMIn::r.squaredGLMM(tbmin.geog.final); tbmin.geog.final.r2.mumin # use R2m value for marginal R^2
+# R^2 for final model is 0.2372621
+
+# Now get table ranked by deltaAICC with relevant model parameters
+model.sel(tbmin.geog.final, tbmin.geog.full, tbmin.geog.null)
+```
+
+
+# Model Set 2, Model 1, TbMin: Post-hoc testing and lsmeans() for differences between main effects and interaction 
+```{r}
+# Use Kenward-Roger df if available (works with lmerTest; harmless if not)
+# (If this errors, just delete the emm_options() line.)
+emm_options(lmer.df = "kenward-roger")
+
+
+# Post-hoc for FINAL model
+# tbmin.geog.final ~ state + (1|indivID)
+# Estimated marginal means (LS-means) by geography
+emm_state_tbmin <- emmeans(tbmin.geog.final, ~ state); emm_state_tbmin
+
+# Pairwise contrast (NM vs CA). Tukey is fine, but with 2 levels it's identical to no adjustment.
+pairs(emm_state_tbmin, adjust = "tukey")
+
+# Together, what these two mean: New Mexico spring roadrunners have significantly higher TbMin than CA roadrunners (p=0.0061, Tukey)
+
+# Contrast table with estimate/SE/df/t/p explicitly:
+summary(pairs(emm_state_tbmin), infer = TRUE)
+
+# Effect size-ish view (difference and CI only)
+confint(pairs(emm_state_tbmin))
+
+# To back up this finding, report effect size: 
+tbmin.geog.final <- lmer(tbmin ~ state + (1|indivID), data = tbmin_spring, REML = FALSE)
+summary(tbmin.geog.final)
+confint(tbmin.geog.final, method="profile")  # or bootstrap CI if profile struggles
+  # This gives CIs for fixed effects parameters - so this is an actual temperature range
+emmeans(tbmin.geog.final, ~ state) |> pairs()
+
+# We are 95% confident that the true NM–CA difference in spring TbMin lies between +1.1 °C and +3.9 °C.
+```
+
+
+# Model Set 2, Model 1, tbmin_geog: Model comparison tables (Tables 1-2 in paper)
+```{r}
+# Model selection based on AIC (includes # parameters (k), AICc, deltaAIC, and weights)
+# Before doing this, need to re-run models w/ ML instead of REML for model comparison
+tbmin_geog_null_modsel_tbmin  <- lmer(tbmin ~ 1 + (1|indivID), data = tbmin_spring, REML = FALSE)
+tbmin_geog_full_modsel_tbmin <- lmer(tbmin ~ tamin_c + state + sex + (1|indivID), data = tbmin_spring) # Note that this model wasn't fitted w/ ML
+tbmin_geog_final_modsel_tbmin <- lmer(tbmin ~ state + (1|indivID), data = tbmin_spring, REML = FALSE)
+cand_models_tbmin_geog <- list(tbmin.final = tbmin_geog_final_modsel_tbmin, tbmin.null  = tbmin_geog_null_modsel_tbmin, tbmin.full = tbmin_geog_full_modsel_tbmin)
+
+# Table 1: Compare model sets, produce model output
+ms_tbmin_geog <- MuMIn::model.sel(cand_models_tbmin_geog, rank = "AICc")
+
+table1_modsel_tbmin_geog <- data.frame(
+  model     = rownames(ms_tbmin_geog),
+  K         = ms_tbmin_geog$df,
+  Wi        = round(ms_tbmin_geog$weight, 2),
+  AICc      = round(ms_tbmin_geog$AICc, 2),
+  deltaAICc = round(ms_tbmin_geog$delta, 2),
+  row.names = NULL,
+  check.names = FALSE
+)
+
+# Rank by deltaAICc (ascending)
+table1_modsel_tbmin_geog <- table1_modsel_tbmin_geog[order(table1_modsel_tbmin_geog$deltaAICc), ]
+print(table1_modsel_tbmin_geog)
+
+write.csv(table1_modsel_tbmin_geog, "Table1_tbmin_geog_ModelSelection_AICc_2026-08-30.csv", row.names = FALSE)
+
+
+# Identify top model (this should match what we have above)
+top_model_name_tbmin_geog <- table1_modsel_tbmin_geog$model[1]
+top_model_tbmin_geog      <- cand_models_tbmin_geog[[top_model_name_tbmin_geog]]
+
+## TABLE 2: Coefficients from top model (beta, SE, 95% CI; 2 decimals)
+# NOTE: These aren't model-averaged because we aren't doing model comparison; just reported betas from final & null models
+beta_tbmin_geog <- fixef(top_model_tbmin_geog)
+se_tbmin_geog   <- sqrt(diag(vcov(top_model_tbmin_geog)))
+
+z_vals_tbmin_geog <- beta_tbmin_geog / se_tbmin_geog
+p_vals_tbmin_geog <- 2 * (1 - pnorm(abs(z_vals_tbmin_geog)))
+
+sig_tbmin_geog <- ifelse(p_vals_tbmin_geog < 0.001, "***",
+                    ifelse(p_vals_tbmin_geog < 0.01,  "**",
+                           ifelse(p_vals_tbmin_geog < 0.05, "*", "")))
+
+z <- qnorm(0.975)
+lcl_tbmin_geog <- beta_tbmin_geog - z * se_tbmin_geog
+ucl_tbmin_geog <- beta_tbmin_geog + z * se_tbmin_geog
+
+table2_topcoef_tbmin_geog <- data.frame(
+  top_model = top_model_name_tbmin_geog,
+  parameter = names(beta_tbmin_geog),
+  beta      = round(unname(beta_tbmin_geog), 2),
+  SE        = round(unname(se_tbmin_geog), 2),
+  LCL       = round(unname(lcl_tbmin_geog), 2),
+  UCL       = round(unname(ucl_tbmin_geog), 2),
+  p_value   = round(unname(p_vals_tbmin_geog), 3),
+  sig       = sig_tbmin_geog,
+  row.names = NULL,
+  check.names = FALSE
+)
+table2_topcoef_tbmin_geog
+
+write.csv(table2_topcoef_tbmin_geog, paste0("Table2_tbmin_geog_TopModelCoefficients_2028-08-30.csv"), row.names = FALSE)
+```
+
+######
+
+
+# Model Set 2, Model 2, tbmax: Fit model and assess fit 
+```{r}
+# Fit full model 
+tbmax.geog.full <- lmer(tbmax ~ tamax_c + state + sex + (1|indivID), data=tbmax_spring) 
+summary(tbmax.geog.full)
+Anova(tbmax.geog.full, type=3)
+round(AIC(tbmax.geog.full), 3) # 42.578
+
+# Check assumptions w/ diagnostic plots (lm_diag_plots function doesn't work w/ S4 class)
+
+# DIAGNOSTICS
+# Residuals vs. fitted values 
+plot(tbmax.geog.full) # looks alright, no patterns evident 
+
+hist((resid(tbmax.geog.full) - mean(resid(tbmax.geog.full))) / sd(resid(tbmax.geog.full)), freq = FALSE); curve(dnorm, add = TRUE)
+# Check distribution with normal curve overlaid 
+plot(resid(tbmax.geog.full))
+# Resid plots: No more than ~5% of cases should have abs values above 2; no more than ~1% should have abs values above 2.5
+# Any absolute value above 3 is an outlier 
+
+# QQPLOT 
+qqnorm(resid(tbmax.geog.full))
+qqline(resid(tbmax.geog.full))  # just ok
+
+# COOK'S D
+plot(cooks.distance(tbmax.geog.full)) # Any value above Cook's D of 1.0 is a highly influential value
+# things look good 
+
+# LEVERAGE 
+plot(hatvalues(tbmax.geog.full)) # this shows you leverage 
+
+# Variance explained by random effect of +(1|indivID): 
+tbmax.geog.full.var <- (1.45515 / (1.45515 + 0.08088)); tbmax.geog.full.var # 94.7% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+
+#######
+
+# REDUCE MODEL 
+
+# Begin by dropping least significant terms and re-running to assess at every step.  
+# Drop interaction first; not sig and slopes are also relatively equal 
+tbmax.geog.red <- update(tbmax.geog.full, ~ . - sex) # Drop non-significant term of taflux
+summary(tbmax.geog.red)
+Anova(tbmax.geog.red, type=3) 
+round(AICc(tbmax.geog.red), 3) # 44.558
+
+#AIC went marginally up, so leave one step above  this
+tbmax.geog.red <- update(tbmax.geog.red, ~ . - state) # Drop non-significant term of taflux
+summary(tbmax.geog.red)
+Anova(tbmax.geog.red, type=3)
+round(AICc(tbmax.geog.red), 3) # 44.538
+
+#######
+
+# Final model 
+tbmax.geog.final <- tbmax.geog.red
+summary(tbmax.geog.final)
+Anova(tbmax.geog.final, type=2)
+round(AIC(tbmax.geog.final), 3) # 43.486
+# When to use sums of squares types: Use Type I only when there is a serious theoretical reason for it, 
+# Use Type II when there is no interaction, use Type III when there is interaction.
+
+# Examine variance-covariance matrix
+vcov(tbmax.geog.final) # Nothing highly correlated; looks ok
+
+# Variance explained by random effect of +(1|indivID): 
+tbmax.geog.final.var <- (0.91499 / (0.91499 + 0.08096)); tbmax.geog.final.var # 91.9% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+
+#######
+
+# Fit null model 
+tbmax.geog.null <- lmer(tbmax ~ 1 + (1|indivID), data=tbmax_spring) 
+summary(tbmax.geog.null)
+Anova(tbmax.geog.null, type=3)
+round(AIC(tbmax.geog.null), 3) # 36.05
+
+# Variance explained by random effect of +(1|indivID): 
+tbmax.geog.null.var <- (0.85475 / (0.85475 + 0.08217)); tbmax.geog.null.var # 91.2% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+
+
+#######
+
+# Compare null and final models
+# Note: this comparison automatically refits models with REML=FALSE (aka no ML), so comparison is ok
+tbmax.geog.comparison <- anova(tbmax.geog.final, tbmax.geog.null); tbmax.geog.comparison
+# These two models are not sig different; final fits significantly better than null 
+
+# Compare null and full AIC scores
+AIC(tbmax.geog.final, tbmax.geog.full, tbmax.geog.null) # tbmax.final is better than null
+
+#                  df      AIC
+# tbmax.geog.final  5 42.53757
+# tbmax.geog.full   6 42.19635
+# tbmax.geog.null   3 36.05048
+
+#######
+
+# CALCULATE R^2 
+tbmax.geog.final.r2.mumin <- MuMIn::r.squaredGLMM(tbmax.geog.final); tbmax.geog.final.r2.mumin # use R2m value for marginal R^2
+# R^2 for final model is 0.04952614
+
+# Now get table ranked by deltaAICC with relevant model parameters
+model.sel(tbmax.geog.final, tbmax.geog.full, tbmax.geog.null)
+```
+
+
+# Model Set 2, Model 2, tbmax: Post-hoc testing and lsmeans() for differences between main effects and interaction 
+```{r}
+# Top model was intercept-only model, so we have little to interpret here...
+```
+
+
+# Model Set 2, Model 1, tbmax_geog: Model comparison tables (Tables 1-2 in paper)
+```{r}
+# Model selection based on AIC (includes # parameters (k), AICc, deltaAIC, and weights)
+# Before doing this, need to re-run models w/ ML instead of REML for model comparison
+tbmax_geog_null_modsel_tbmax  <- lmer(tbmax ~ 1 + (1|indivID), data = tbmax_spring, REML = FALSE)
+tbmax_geog_full_modsel_tbmax <- lmer(tbmax ~ tamax_c + state + sex + (1|indivID), data = tbmax_spring, REML=FALSE) 
+tbmax_geog_final_modsel_tbmax <- lmer(tbmax ~ tamax_c + (1|indivID), data = tbmax_spring, REML = FALSE)
+cand_models_tbmax_geog <- list(tbmax.final = tbmax_geog_final_modsel_tbmax, tbmax.null  = tbmax_geog_null_modsel_tbmax, tbmax.full = tbmax_geog_full_modsel_tbmax)
+
+# Table 1: Compare model sets, produce model output
+ms_tbmax_geog <- MuMIn::model.sel(cand_models_tbmax_geog, rank = "AICc")
+
+table1_modsel_tbmax_geog <- data.frame(
+  model     = rownames(ms_tbmax_geog),
+  K         = ms_tbmax_geog$df,
+  Wi        = round(ms_tbmax_geog$weight, 2),
+  AICc      = round(ms_tbmax_geog$AICc, 2),
+  deltaAICc = round(ms_tbmax_geog$delta, 2),
+  row.names = NULL,
+  check.names = FALSE
+)
+
+# Rank by deltaAICc (ascending)
+table1_modsel_tbmax_geog <- table1_modsel_tbmax_geog[order(table1_modsel_tbmax_geog$deltaAICc), ]
+print(table1_modsel_tbmax_geog)
+
+write.csv(table1_modsel_tbmax_geog, "Table1_tbmax_geog_ModelSelection_AICc_2026-08-30.csv", row.names = FALSE)
+
+
+# Identify top model (this should match what we have above)
+top_model_name_tbmax_geog <- table1_modsel_tbmax_geog$model[1]
+top_model_tbmax_geog      <- cand_models_tbmax_geog[[top_model_name_tbmax_geog]]
+
+## TABLE 2: Coefficients from top model (beta, SE, 95% CI; 2 decimals)
+# NOTE: These aren't model-averaged because we aren't doing model comparison; just reported betas from final & null models
+beta_tbmax_geog <- fixef(top_model_tbmax_geog)
+se_tbmax_geog   <- sqrt(diag(vcov(top_model_tbmax_geog)))
+
+z_vals_tbmax_geog <- beta_tbmax_geog / se_tbmax_geog
+p_vals_tbmax_geog <- 2 * (1 - pnorm(abs(z_vals_tbmax_geog)))
+
+sig_tbmax_geog <- ifelse(p_vals_tbmax_geog < 0.001, "***",
+                    ifelse(p_vals_tbmax_geog < 0.01,  "**",
+                           ifelse(p_vals_tbmax_geog < 0.05, "*", "")))
+
+z <- qnorm(0.975)
+lcl_tbmax_geog <- beta_tbmax_geog - z * se_tbmax_geog
+ucl_tbmax_geog <- beta_tbmax_geog + z * se_tbmax_geog
+
+table2_topcoef_tbmax_geog <- data.frame(
+  top_model = top_model_name_tbmax_geog,
+  parameter = names(beta_tbmax_geog),
+  beta      = round(unname(beta_tbmax_geog), 2),
+  SE        = round(unname(se_tbmax_geog), 2),
+  LCL       = round(unname(lcl_tbmax_geog), 2),
+  UCL       = round(unname(ucl_tbmax_geog), 2),
+  p_value   = round(unname(p_vals_tbmax_geog), 3),
+  sig       = sig_tbmax_geog,
+  row.names = NULL,
+  check.names = FALSE
+)
+table2_topcoef_tbmax_geog
+
+write.csv(table2_topcoef_tbmax_geog, paste0("Table2_tbmax_geog_TopModelCoefficients_2026-08-30.csv"), row.names = FALSE)
+```
+
+
+
+###### MODEL SET 2: GEOGRAPHIC DIFFS ########
+In this next model set, we want to compare geographic and any sex differences among spring roadrunners from CA and NM. 
+
+# Model Set 2, Model 3, tbflux: Fit model and assess fit 
+```{r}
+# Fit full model 
+tbflux.geog.full <- lmer(tbflux ~ taflux_c + state + sex + (1|indivID), data=tbflux_spring) 
+summary(tbflux.geog.full)
+Anova(tbflux.geog.full, type=3)
+round(AIC(tbflux.geog.full), 3) # 145.828
+
+# Check assumptions w/ diagnostic plots (lm_diag_plots function doesn't work w/ S4 class)
+# See good diagnostics interpretation description on pg. 292 of Discovering Statistics in R
+
+# DIAGNOSTICS
+# Residuals vs. fitted values 
+plot(tbflux.geog.full) # looks alright, no patterns evident 
+
+hist((resid(tbflux.geog.full) - mean(resid(tbflux.geog.full))) / sd(resid(tbflux.geog.full)), freq = FALSE); curve(dnorm, add = TRUE)
+# Check distribution with normal curve overlaid 
+plot(resid(tbflux.geog.full))
+# Resid plots: No more than ~5% of cases should have abs values above 2; no more than ~1% should have abs values above 2.5
+# Any absolute value above 3 is an outlier 
+
+# QQPLOT 
+qqnorm(resid(tbflux.geog.full))
+qqline(resid(tbflux.geog.full))  # Some points off at the tails, but nothing crazy suspect
+
+# COOK'S D
+plot(cooks.distance(tbflux.geog.full)) # Any value above Cook's D of 1.0 is a highly influential value
+# things look good 
+
+# LEVERAGE 
+plot(hatvalues(tbflux.geog.full)) # this shows you leverage 
+
+# Variance explained by random effect of +(1|indivID): 
+tbflux.geog.full.var <- (3.745 / (3.745 + 1.447)); tbflux.geog.full.var # 72.1% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+
+#######
+
+# REDUCE MODEL 
+
+# Begin by dropping least significant terms and re-running to assess at every step.  
+# Drop interaction first; not sig and slopes are also relatively equal 
+tbflux.geog.red <- update(tbflux.geog.full, ~ . - taflux_c) # Drop non-significant term of taflux
+summary(tbflux.geog.red)
+Anova(tbflux.geog.red, type=3) 
+round(AICc(tbflux.geog.red), 3) # 141.062
+
+tbflux.geog.red <- update(tbflux.geog.red, ~ . - sex) # Drop non-significant term of taflux
+summary(tbflux.geog.red)
+Anova(tbflux.geog.red, type=3)
+round(AICc(tbflux.geog.red), 3) # 141.399
+
+
+
+#######
+
+# Final model 
+tbflux.geog.final <- tbflux.geog.red
+summary(tbflux.geog.final)
+Anova(tbflux.geog.final, type=2)
+round(AIC(tbflux.geog.final), 3) # 140.288
+# When to use sums of squares types: Use Type I only when there is a serious theoretical reason for it, 
+# Use Type II when there is no interaction, use Type III when there is interaction.
+
+# Examine variance-covariance matrix
+vcov(tbflux.geog.final) # Nothing highly correlated; looks ok
+
+# Variance explained by random effect of +(1|indivID): 
+tbflux.geog.final.var <- (1.071 / (1.071 + 1.430)); tbflux.geog.full.var # 72.1% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+
+
+#######
+
+# Fit null model 
+tbflux.geog.null <- lmer(tbflux ~ 1 + (1|indivID), data=tbflux_spring) 
+summary(tbflux.geog.null)
+Anova(tbflux.geog.null, type=3)
+round(AIC(tbflux.geog.null), 3) # 142.674
+
+#######
+
+# Compare null and final models
+# Note: this comparison automatically refits models with REML=FALSE (aka no ML), so comparison is ok
+tbflux.comparison <- anova(tbflux.geog.final, tbflux.geog.null); tbflux.comparison
+# These two models *not* are significantly different; final fits significantly better than null 
+
+# Compare null and full AIC scores
+AIC(tbflux.geog.final, tbflux.geog.full, tbflux.geog.null) # tbflux.final is better than null
+
+#######
+
+# CALCULATE R^2 
+tbflux.geog.final.r2.mumin <- MuMIn::r.squaredGLMM(tbflux.geog.final); tbflux.geog.final.r2.mumin # use R2m value for marginal R^2
+# R^2 for final model is 0.06911861
+
+# Now get table ranked by deltaAICC with relevant model parameters
+model.sel(tbflux.geog.final, tbflux.geog.full, tbflux.geog.null)
+```
+
+
+# Model Set 2, Model 3, tbflux: Post-hoc testing and lsmeans() for differences between main effects and interaction 
+```{r}
+# Use Kenward-Roger df if available (works with lmerTest; harmless if not)
+# (If this errors, just delete the emm_options() line.)
+emm_options(lmer.df = "kenward-roger")
+
+# ----------------------------
+# Post-hoc for FINAL model
+# tbflux.geog.final ~ state + (1|indivID)
+# Estimated marginal means (LS-means) by geography
+emm_state_tbflux <- emmeans(tbflux.geog.final, ~ state); emm_state_tbflux
+
+# Pairwise contrast (NM vs CA). Tukey is fine, but with 2 levels it's identical to no adjustment.
+pairs(emm_state_tbflux, adjust = "tukey")
+
+# Together, what these two mean: California spring roadrunners have 1.98C higher TbFlux than spring NM roadrunners, but effect is not sig (p=0.2380, Tukey)
+
+# Contrast table with estimate/SE/df/t/p explicitly:
+summary(pairs(emm_state_tbflux), infer = TRUE)
+
+# Effect size-ish view (difference and CI only)
+confint(pairs(emm_state_tbflux))
+
+# To back up this finding, report effect size: 
+tbflux.geog.final <- lmer(tbflux ~ state + (1|indivID), data = tbflux_spring, REML = FALSE)
+summary(tbflux.geog.final)
+confint(tbflux.geog.final, method="profile")  # or bootstrap CI if profile struggles
+  # This gives CIs for fixed effects parameters - so this is an actual temperature range
+emmeans(tbflux.geog.final, ~ state) |> pairs()
+
+# We are 95% confident that the true NM–CA difference in spring tbflux lies between -4.3°C and 0.31°C.
+```
+
+
+# Model Set 2, Model 1, tbflux_geog: Model comparison tables (Tables 1-2 in paper)
+```{r}
+# Model selection based on AIC (includes # parameters (k), AICc, deltaAIC, and weights)
+# Before doing this, need to re-run models w/ ML instead of REML for model comparison
+tbflux_geog_null_modsel_tbflux  <- lmer(tbflux ~ 1 + (1|indivID), data = tbflux_spring, REML = FALSE)
+tbflux_geog_full_modsel_tbflux <- lmer(tbflux ~ taflux_c + state + sex + (1|indivID), data = tbflux_spring) # Fit without ML / with REML
+tbflux_geog_final_modsel_tbflux <- lmer(tbflux ~ state + (1|indivID), data = tbflux_spring, REML = FALSE)
+cand_models_tbflux_geog <- list(tbflux.final = tbflux_geog_final_modsel_tbflux, tbflux.null  = tbflux_geog_null_modsel_tbflux, tbflux.full = tbflux_geog_full_modsel_tbflux)
+
+# Table 1: Compare model sets, produce model output
+ms_tbflux_geog <- MuMIn::model.sel(cand_models_tbflux_geog, rank = "AICc")
+
+table1_modsel_tbflux_geog <- data.frame(
+  model     = rownames(ms_tbflux_geog),
+  K         = ms_tbflux_geog$df,
+  Wi        = round(ms_tbflux_geog$weight, 2),
+  AICc      = round(ms_tbflux_geog$AICc, 2),
+  deltaAICc = round(ms_tbflux_geog$delta, 2),
+  row.names = NULL,
+  check.names = FALSE)
+
+# Rank by deltaAICc (ascending)
+table1_modsel_tbflux_geog <- table1_modsel_tbflux_geog[order(table1_modsel_tbflux_geog$deltaAICc), ]
+print(table1_modsel_tbflux_geog)
+
+write.csv(table1_modsel_tbflux_geog, "Table1_tbflux_geog_ModelSelection_AICc_2025-12-30.csv", row.names = FALSE)
+
+
+# Identify top model (this should match what we have above)
+top_model_name_tbflux_geog <- table1_modsel_tbflux_geog$model[1]
+top_model_tbflux_geog      <- cand_models_tbflux_geog[[top_model_name_tbflux_geog]]
+
+## TABLE 2: Coefficients from top model (beta, SE, 95% CI; 2 decimals)
+# NOTE: These aren't model-averaged because we aren't doing model comparison; just reported betas from final & null models
+beta_tbflux_geog <- fixef(top_model_tbflux_geog)
+se_tbflux_geog   <- sqrt(diag(vcov(top_model_tbflux_geog)))
+
+z_vals_tbflux_geog <- beta_tbflux_geog / se_tbflux_geog
+p_vals_tbflux_geog <- 2 * (1 - pnorm(abs(z_vals_tbflux_geog)))
+
+sig_tbflux_geog <- ifelse(p_vals_tbflux_geog < 0.001, "***",
+                    ifelse(p_vals_tbflux_geog < 0.01,  "**",
+                           ifelse(p_vals_tbflux_geog < 0.05, "*", "")))
+
+z <- qnorm(0.975)
+lcl_tbflux_geog <- beta_tbflux_geog - z * se_tbflux_geog
+ucl_tbflux_geog <- beta_tbflux_geog + z * se_tbflux_geog
+
+table2_topcoef_tbflux_geog <- data.frame(
+  top_model = top_model_name_tbflux_geog,
+  parameter = names(beta_tbflux_geog),
+  beta      = round(unname(beta_tbflux_geog), 2),
+  SE        = round(unname(se_tbflux_geog), 2),
+  LCL       = round(unname(lcl_tbflux_geog), 2),
+  UCL       = round(unname(ucl_tbflux_geog), 2),
+  p_value   = round(unname(p_vals_tbflux_geog), 3),
+  sig       = sig_tbflux_geog,
+  row.names = NULL,
+  check.names = FALSE
+)
+table2_topcoef_tbflux_geog
+
+write.csv(table2_topcoef_tbflux_geog, paste0("Table2_tbflux_geog_TopModelCoefficients_2025-12-30", top_model_name_tbflux, ".csv"), row.names = FALSE)
+```
+
+
+
+
+#### HETEROTHERMY INDEX MODELS #####
+Added during revision at the request of a reviewer 
+
+The Heterothermy Index (HI) doesn't estimate how cold a bird gets - it measures the overall magnitude of deviation of body temperature from that bird's normothermic temperature over the entire period being analyzed.
+
+Importantly, HI integrates both depth and duration of heterothermy. A bird could get a relatively high HI by dropping Tb very deeply for a shorter period, or by maintaining a moderately depressed Tb for a long period. This integration of the magnitude and duration of Tb deviations is one of the main reasons Boyles et al. proposed the metric.
+
+e.g., what does an HI of 2 versus 6°C mean? A bird with:
+HI ≈ 2°C maintained Tb relatively close to its normothermic value over that 24-h cycle.
+HI ≈ 6°C spent more of the day substantially displaced from normothermy and/or reached much larger Tb deviations.
+
+# Read in Heterothermy Index datasets for modeling
+```{r}
+# Read in HI by day index made in 1_RR_Hypothermia_ProcessingStats for Heterothermy modeling
+HI_by_day <- read.csv("HeterothermyIndex_ByDay_2026-08-29.csv", stringsAsFactors = FALSE)
+
+# Now get TaMin and TaMax per each bird per day
+HI_by_day <- HI_by_day %>%
+  left_join(
+    minmax_nm %>%
+      dplyr::select(indivID, plot_date = date, TaMin = tamin, TaMax = tamax),
+    by = c("indivID", "plot_date"),
+    relationship = "many-to-one"
+  )
+```
+
+
+# Premodeling checks - Center predictors
+Centering redefines zero to be a typical value instead of a zero (which isn't meaningful for temperature, often.) Centering continuous predictors—especially those involved in interactions—ensures that model coefficients represent effects at biologically meaningful conditions rather than at arbitrary or unobserved values.
+
+That is particularly useful because we know we're dealing w/ a TaMin*season interaction (see below). Centering makes the lower-order seasonal effect biologically interpretable: season:winter is the winter–spring difference in HI at the median observed TaMin, rather than at TaMin = 0°C.
+
+Important note: The slopes, interaction, fitted values, and overall model fit don't change when fitting models w/ TaMin vs TaMin_c. BUT, the intercept and the main effect of season *do* change because their reference point changes.
+```{r}
+# Median-center continuous predictors used in interactions
+# (keeps originals for transparency / plotting)
+HI_by_day$TaMin_c <- HI_by_day$TaMin - median(HI_by_day$TaMin,  na.rm = TRUE)
+
+# checks (should be ~0)
+median(HI_by_day$TaMin_c,  na.rm = TRUE)
+```
+
+# Heterothermy models
+```{r}
+# Fit full model 
+hi.full <- lmer(HI ~ TaMin_c*season + (1|indivID), data=HI_by_day) 
+summary(hi.full)
+Anova(hi.full, type=3)
+round(AIC(hi.full), 3) # 166.959
+
+# Check assumptions w/ diagnostic plots (lm_diag_plots function doesn't work w/ S4 class)
+# See good diagnostics interpretation description on pg. 292 of Discovering Statistics in R
+
+# DIAGNOSTICS
+# Residuals vs. fitted values 
+plot(hi.full) # looks alright, no patterns evident 
+
+hist((resid(hi.full) - mean(resid(hi.full))) / sd(resid(hi.full)), freq = FALSE); curve(dnorm, add = TRUE)
+# Check distribution with normal curve overlaid 
+plot(resid(hi.full))
+# Resid plots: No more than ~5% of cases should have abs values above 2; no more than ~1% should have abs values above 2.5
+# Any absolute value above 3 is an outlier 
+
+# QQPLOT 
+qqnorm(resid(hi.full))
+qqline(resid(hi.full))  # Some points off at the tails, but nothing crazy suspect
+
+# COOK'S D
+plot(cooks.distance(hi.full)) # Any value above Cook's D of 1.0 is a highly influential value
+# things look good 
+
+# LEVERAGE 
+plot(hatvalues(hi.full)) # this shows you leverage 
+
+# Variance explained by random effect of +(1|indivID): 
+hi.full.var <- (0.01266 / (0.01266 + 0.34001)); hi.full.var # 0.04% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+# 0.03589758
+
+#######
+
+# REDUCE MODEL 
+
+# The above linear model is our final model 
+# model can’t be reduced because interaction is significant; thus, main effects can’t be removed). 
+# This also means that our slopes are not equal.
+
+#######
+
+# Final model 
+hi.final <- hi.full
+summary(hi.final)
+Anova(hi.final, type=3)
+round(AIC(hi.final), 3) # 281.854
+# When to use sums of squares types: Use Type I only when there is a serious theoretical reason for it, 
+# Use Type II when there is no interaction, use Type III when there is interaction.
+
+# Variance explained by random effect of +(1|indivID): 
+hi.final.var <- (0.01266 / (0.01266 + 0.34001)); hi.final.var # 0.04% of variance in model explained by indivID
+# This is: random effect variance / (random effect variance + residual variance)
+# 0.03589758
+
+# Examine variance-covariance matrix
+# Variance (aka how much a single variable varies; aka spread) on the diagonal 
+# Covariance (how changes in one variable are associated with changes in a second variable) on off diagonals
+# High covariance (>0.8) between two predictors suggests multicollinearity; best suggestion is to drop one variable
+# High correlation betwen a predictor and the intercept isn't a big deal
+vcov(hi.final) # Nothing highly correlated; looks ok
+
+#######
+
+# Fit null model 
+hi.null <- lmer(HI ~ 1 + (1|indivID), data=HI_by_day) 
+summary(hi.null)
+Anova(hi.null, type=3)
+round(AIC(hi.null), 3) # 177.357
+
+#######
+
+# Compare null and final models
+# Note: this comparison automatically refits models with REML=FALSE (aka no ML), so comparison is ok
+hi.comparison <- anova(hi.final, hi.null); hi.comparison
+# These two models are significantly different; final fits significantly better than null 
+
+# Compare null and full AIC scores
+AIC(hi.final, hi.null) # hi.final is better than null
+
+#######
+
+# CALCULATE R^2 
+hi.final.r2.mumin <- MuMIn::r.squaredGLMM(hi.final); hi.final.r2.mumin # use R2m value for marginal R^2
+
+# R^2 for final model is 0.7712186
+
+# Now get table ranked by deltaAICC with relevant model parameters
+model.sel(hi.final, hi.null)
+```
+
+
+# Heterothermy Models: Post-hoc testing and lsmeans() for differences between main effects and interaction 
+```{r}
+library(emmeans)
+library(interactions)
+
+# Main seasonal contrast 
+# IMPORTANT: with an interaction, "season effect" depends on TaMin.
+# By default, emmeans evaluates at mean(TaMin) unless you tell it otherwise.
+
+# Estimated HI by season at median-centered TaMin (TaMin_c = 0)
+hi_emm_season <- emmeans(hi.final, ~ season, at=list(TaMin_c=0)); hi_emm_season
+
+# At mean TaMin, predicted HI was approximately 1.84°C higher in winter than in spring.
+
+# Test the TaMin slope separately within spring and winter
+# Simple slopes of TaMin within each season
+hi_slopes <- emtrends(hi.final, ~ season, var="TaMin_c"); hi_slopes
+
+# test each slope from zero
+test(hi_slopes)
+
+# Test whether slopes differ
+pairs(hi_slopes)
+```
+
+
+# Heterothermy Model Comparison tables
+```{r}
+# Model selection based on AIC (includes # parameters (k), AICc, deltaAIC, and weights)
+# Before doing this, need to re-run models w/ ML instead of REML for model comparison
+HI_null_modsel  <- lmer(HI ~ 1 + (1|indivID), data = HI_by_day, REML = FALSE)
+HI_final_modsel <- lmer(HI ~ TaMin_c*season + (1|indivID), data = HI_by_day, REML = FALSE)
+cand_models_HI <- list(HI.final_mod = HI_final_modsel, HI.null.mod  = HI_null_modsel)
+
+# Table 1: Compare model sets, produce model output
+ms_HI <- MuMIn::model.sel(cand_models_HI, rank = "AICc")
+
+table1_modsel_HI <- data.frame(
+  model     = rownames(ms_HI),
+  K         = ms_HI$df,
+  Wi        = round(ms_HI$weight, 2),
+  AICc      = round(ms_HI$AICc, 2),
+  deltaAICc = round(ms_HI$delta, 2),
+  row.names = NULL,
+  check.names = FALSE)
+
+# Rank by deltaAICc (ascending)
+table1_modsel_HI <- table1_modsel_HI[order(table1_modsel_HI$deltaAICc), ]; print(table1_modsel_HI)
+
+write.csv(table1_modsel_HI, "Table1_HI_ModelSelection_AICc_2026-08-30.csv", row.names = FALSE)
+
+# Identify top model (this should match what we have above)
+top_model_name_HI <- table1_modsel_HI$model[1]
+top_model_HI      <- cand_models_HI[[top_model_name_HI]]
+
+## TABLE 2: Coefficients from top model (beta, SE, 95% CI; 2 decimals)
+# NOTE: These aren't model-averaged because we aren't doing model comparison; just reported betas from final & null models
+beta_HI <- fixef(top_model_HI)
+se_HI   <- sqrt(diag(vcov(top_model_HI)))
+
+z_vals_HI <- beta_HI / se_HI
+p_vals_HI <- 2 * (1 - pnorm(abs(z_vals_HI)))
+
+sig_HI <- ifelse(p_vals_HI < 0.001, "***",
+                    ifelse(p_vals_HI < 0.01,  "**",
+                           ifelse(p_vals_HI < 0.05, "*", "")))
+
+z <- qnorm(0.975)
+lcl_HI <- beta_HI - z * se_HI
+ucl_HI <- beta_HI + z * se_HI
+
+table2_topcoef_HI <- data.frame(
+  top_model = top_model_name_HI,
+  parameter = names(beta_HI),
+  beta      = round(unname(beta_HI), 2),
+  SE        = round(unname(se_HI), 2),
+  LCL       = round(unname(lcl_HI), 2),
+  UCL       = round(unname(ucl_HI), 2),
+  p_value   = round(unname(p_vals_HI), 3),
+  sig       = sig_HI,
+  row.names = NULL,
+  check.names = FALSE)
+table2_topcoef_HI
+
+write.csv(table2_topcoef_HI, paste0("Table2_HI_TopModelCoefficients_2026-08-30.csv"), row.names = FALSE)
+```
+
+
+#########################
+
+
+# PLOTS AND FIGURES FOR PAPER
+
+# Now get Hypo Depth values for Figure 3F plot
+
+# Read in hypo_depth data
+```{r}
+hypo_depth_dat <- read.csv("Roadrunner_MinMaxData_NM-and-CA_2025-12-30_Normothermy_2026-03-12.csv", stringsAsFactors = FALSE)
+# This is a copy of our minmax data outputted from the RR_FacultativeHypothermia.Rmd. BUT, I hand-added the average normothermy estimates per bird
+# that we calculated to be able to calculate "hypothermia depth" as normothermy minus TbMin. 
+
+# This is a bit sloppy, but you'll need this below
+plot_df <- hypo_depth_dat
+
+# Calculate hypothermia depth (normothermy minus TbMin)
+hypo_depth_dat$hypo_depth <- plot_df$normothermy-plot_df$tbmin
+```
+
+
+# Make single data subsets you need
+```{r}
+hypo_depth.sub <- prep_model_df(hypo_depth_dat, c("indivID","sex","season","state","date","hypo_depth","taflux")) # 85 obs
+
+# NM-only subset (for seasonal comparison) 
+hypo_depth_nm  <- hypo_depth.sub %>% filter(state == "newmexico") # 83 obs
+
+# Spring-only subset (for geographic comparisons)
+hypo_depth_spring <- hypo_depth.sub %>% filter(season == "spring") # 41 obs
+```
+
+
+# Rerun mini copy of Model set 1, Model 3 but with hypo_depth instead of TbFlux
+Use final model, as determined from TbFlux models since these values are equivalent and prelim modeling demonstrated this. Obtain p-value in post-hoc comparison for Figure 3D comparing hypo_depth between CA spring and NM spring.
+```{r}
+library(emmeans)
+hypo_depth_season <- lmer(hypo_depth ~ season + (1|indivID), data=hypo_depth_nm) 
+summary(hypo_depth_season)
+Anova(hypo_depth_season, type=3)
+round(AIC(hypo_depth_season), 3) # 304.726
+
+## Note that I don't have taflux*season in here becasue the goal is to look at simple differences between groups for Fig 3F
+
+# ----------------------------
+# Post-hoc for FINAL model
+# Estimated marginal means (LS-means) by geography
+emm_season_hypodepth <- emmeans(hypo_depth_season, ~ season); emm_season_hypodepth
+
+# Pairwise contrast (NM vs CA). Tukey is fine, but with 2 levels it's identical to no adjustment.
+pairs(emm_season_hypodepth, adjust = "tukey")
+
+# Together, what these two mean: New Mexico winter roadrunners have 3.07C greater hypothermia depth than spring NM roadrunners (p=0.0178, Tukey)
+```
+
+
+# Rerun mini copy of Model set 2, Model 3 but with hypo_depth instead of TbFlux
+Use final model, as determined from TbFlux models since these values are equivalent and prelim modeling demonstrated this. Obtain p-value in post-hoc comparison for Figure 3D comparing hypo_depth between CA spring and NM spring.
+```{r}
+hypo_depth_geog <- lmer(hypo_depth ~ state + (1|indivID), data=hypo_depth_spring) 
+summary(hypo_depth_geog)
+Anova(hypo_depth_geog, type=3)
+round(AIC(hypo_depth_geog), 3) # 138.727
+
+# ----------------------------
+# Post-hoc for FINAL model
+# Estimated marginal means (LS-means) by geography
+emm_state_hypodepth <- emmeans(hypo_depth_geog, ~ state); emm_state_hypodepth
+
+# Pairwise contrast (NM vs CA). Tukey is fine, but with 2 levels it's identical to no adjustment.
+pairs(emm_state_hypodepth, adjust = "tukey")
+
+# Together, what these two mean: California spring roadrunners have 3.02C higher hypothermia depth than spring NM roadrunners, but effect is not sig, but marginal (p=0.0667, Tukey)
+```
+
+
+
+# Figure 3: 4-PANEL FIGURE
+This file gets read out and edited in Adobe Illustrator to fix fonts and aesthetics
+```{r}
+library(ggbeeswarm)
+
+# PANEL A: TBMIN V. TAMIN COLORED BY SEASON, SCATTERPLOT 
+# m_plot <- lm(tbmin ~ tamin, data = tbmin.sub)
+# summary(m_plot)$r.squared
+# If I want to get partial R-squared to report in this plot
+
+# Relevel factors so state data appear as we want
+tbmin.sub$state <- factor(tbmin.sub$state, levels = c("newmexico", "california")); str(tbmin.sub$state)
+
+# Now create a "stateseason" variable that will make plotting easy:
+tbmin.sub$stateseason <- paste(tbmin.sub$state, tbmin.sub$season, sep="_")
+tbmin.sub$stateseason <- factor(tbmin.sub$stateseason, levels = c("newmexico_spring", "newmexico_winter", "california_spring")); str(tbmin.sub$stateseason)
+
+
+# PANEL 3A - SCATTERPLOT, modeled relationships between TbMin x TaMin + point estimates (not modeled) for CA birds
+(m1.p3 <- ggplot(tbmin.sub, aes(x=tamin, y=tbmin, colour=stateseason)) + # add shape=state if you want state back
+# p <- p + geom_boxplot(alpha = 0.5, outlier.size=0.1) # Add this back if categorical x-axis variable 
+   # geom_point(data = tbmin.sub, aes(y = tbmin), size = 5.0, alpha=0.7) +
+    geom_jitter(position = position_jitter(width = 0.2), alpha = 0.7, size = 3.0) +
+    stat_smooth(data=tbmin.sub[tbmin.sub$stateseason != "california_spring", ], # this removes the trend line from california_spring
+            aes(y=tbmin, group=stateseason, fill=stateseason),
+            alpha=0.3, size=1, method="lm", se=FALSE) +
+  #  stat_smooth(data=tbmin.sub, aes(y=tbmin, group=stateseason, fill=stateseason), alpha=0.3, size = 1, method="lm", se=FALSE) +
+      # Commented out line above is just full blanket stat_smooth line that adds trend lines for NM *and* CA birds
+      # Adding fullrange=true to stat_smooth extends the fit lines
+    scale_fill_manual(values=c(newmexico_spring="springgreen2", newmexico_winter="#1FABEC", california_spring="#cdad00")) +
+#    scale_shape_manual(values=c("newmexico"=16, "california"=17)) + # Manually sets shape based on geography 
+    labs(y=expression(~italic(T)[b]~"Minimum"~"(°C)"), # Hella confusing formatting for x and y axis labels
+         x=expression(~italic(T)[a]~"Minimum"~"(°C)")) +
+    scale_color_manual(values=c(newmexico_spring="springgreen2", newmexico_winter="#1FABEC", california_spring="#cdad00")) +
+    scale_x_continuous(limits=c(-6,13), breaks = c(-6,-4,-2,0,2,4,6,8,10,12)) +
+    theme_classic() +
+    theme(legend.position = "none") + # Note: orange = spring, blue = winter 
+    ggtitle("A") + # Assign panel number/header
+    theme(plot.title.position = "plot", # parameter "plot" specifies that you want "title" flush with y-axis
+          plot.title = element_text(face="bold")) + # This makes panel header bold 
+    # This is good for labeling figure panels! Avoids having to manually toy w/ hjust and vjust
+    theme(axis.text.y=element_text(size=10), axis.text.x=element_text(size=10), axis.title=element_text(size=14))
+)
+ggsave(m1.p3, filename="m1.p3_TbMin_Vs_TaMin_Scatterplot_ColorBySeason_2026-08-26.pdf", height=7, width=9, units="in") 
+
+
+# PANEL B: BOXPLOT: TOTAL HYPOTHERMIA TIME PER NIGHT
+# Read in data from 1_RR_Hypothermia_ProcesingStats if not already loaded
+night_summary <- read.csv("Hypothermia_NightSummary_2025-12-30.csv")
+
+(p1 <- ggplot(night_summary, aes(x = season, y=total_hypo_min, color=season)) +
+       # geom_quasirandom(aes(color=season), width=0.4, size=4.0, alpha=0.7) + 
+        scale_color_manual(values = c("springgreen2", "#1FABEC")) + 
+        # geom_boxplot(aes(fill=factor(season)), outlier.shape=NA, alpha=0.7) +
+        geom_boxplot(aes(fill=season, fill=after_scale(colorspace::lighten(fill, 0.7))), size = 1.0, outlier.shape = NA) +
+        geom_jitter(width=0.2, size=3.0, alpha=0.7) + 
+            # add size=here to adjust size; width=spread betwen points, default = 0.4
+        scale_fill_manual(values = c("springgreen2", "#1FABEC")) + # orange, blue 
+       # stat_summary(fun=mean, colour="firebrick1", geom="point", shape=18, size=6) + # Red diamonds at mean 
+        theme_classic() +   # theme_classic() removes all gridlines; theme_bw() retains subtle nice gridlines           
+        theme(panel.grid.minor = element_blank()) +
+        #scale_y_discrete(limits = c(1,2,3),labels=c(10,100,1000)) +
+        scale_y_continuous(limits=c(0,930), breaks = c(0, 150, 300, 450, 600, 750, 900)) + 
+        # Tried darkorange for spring and cornflower blue for winter 
+        scale_x_discrete(labels = c("Spring (NM)","Winter (NM)")) +
+       # coord_cartesian(ylim=c(29.6,38.3)) +
+        labs(y="Time in facultative hypothermia\n(min/night)", 
+             x="Season") +
+        theme(legend.position = "none") +
+        ggtitle("B") + # Assign panel number/header
+        theme(plot.title.position = "plot", # parameter "plot" specifies that you want "title" flush with y-axis
+              plot.title = element_text(face="bold")) + # This makes panel header bold 
+      # This is good for labeling figure panels! Avoids having to manually toy w/ hjust and vjust
+        theme(axis.text.y=element_text(size=10), axis.text.x=element_text(size=12), axis.title=element_text(size=14))
+)
+ggsave(p1, filename="Fig3B_HypoTimeBySeason_Boxplot_ColorBySeason_2026-08-26.pdf", height=7, width=9, units="in") 
+
+
+
+###-----
+
+## PANELS C AND D
+
+# Make sure you run lines in code chunk above to raed in this micro dataset!
+plot_df <- hypo_depth_dat
+
+# Read in dat -- you do this above, so this is commented out here. In line above, I just make a copy for plotting to not change object name.
+#plot_df <- read.csv("Roadrunner_MinMaxData_NM-and-CA_2025-12-30_Normothermy_2026-03-12.csv", stringsAsFactors = FALSE)
+#plot_df$hypo_depth <- plot_df$normothermy-plot_df$tbmin # Calculate hypothermia depth (normothermy minus TbMin)
+
+# Ensure numeric
+plot_df <- plot_df %>%
+  mutate(
+    tbmin  = as.numeric(tbmin),
+    hypo_depth = as.numeric(hypo_depth),
+    tbflux = as.numeric(tbflux))
+
+# Create the 3-level grouping used by your brackets (x = 1..3)
+plot_df <- plot_df %>%
+  mutate(
+    group = case_when(
+      state == "california" & season == "spring" ~ "CA spring",
+      state == "newmexico"  & season == "spring" ~ "NM spring",
+      state == "newmexico"  & season == "winter" ~ "NM winter",
+      TRUE ~ NA_character_),
+    group = factor(group, levels = c("CA spring", "NM spring", "NM winter"))) %>%
+  filter(!is.na(group))
+
+# Colors
+group_cols <- c(
+  "CA spring" = "#cdad00",
+  "NM spring" = "springgreen2",
+  "NM winter" = "#1FABEC")
+
+# Now set up some helpers to make panels E-F
+# format p-values for labels
+fmt_p <- function(p) {
+  if (is.na(p)) return("p = NA")
+  if (p < 0.001) return("p < 0.001")
+  paste0("p = ", formatC(p, format = "f", digits = 3))
+}
+
+# bracket tick height + text offset (edit if you want)
+tick_h      <- 0.25
+text_offset <- 0.5
+
+
+# PANEL C: BOXPLOT, TbMin GEOGRAPHIC AND SEASONAL BOX PLOT COMPARISON
+# Set p-values you'll use in plot
+# Manually add these from Tukey-adjusted estimated marginal means (EMM) contrasts (i.e., emmeans, pairs contrasts with seasonal averages)
+p_CA_NM_spring_tbmin <- 0.0061   # CA spring vs NM spring # CA spring vs. NM spring was not sig for TbFlux (geog models; emmeans, pairs contrast)
+p_NM_spr_win_tbmin   <- 0.029   # NM spring vs NM winter # seasonal models; emmeans, pairs contrast)
+
+# keep only finite tbflux (prevents "removed row" warnings)
+plot_df3 <- plot_df %>% filter(is.finite(.data$tbmin))
+
+# MANUAL bracket y-positions 
+y_CA_NM_tbmin <- 39   # bracket height for CA spring vs NM spring
+y_NM_SW_tbmin <- 40   # bracket height for NM spring vs NM winter (set higher to avoid overlap)
+
+
+# New Panel C - Boxplots of TbMin across seasons/populations
+p_tbmin_geo <- ggplot(plot_df3, aes(x = group, y = tbmin, color = group)) +
+  scale_color_manual(values = group_cols) +
+  geom_boxplot(
+    aes(fill = after_scale(colorspace::lighten(color, 0.7))),
+    size = 1.0, outlier.shape = NA) +
+  geom_jitter(width = 0.10, size = 3.0, alpha = 0.7) +
+  theme_classic() +
+  theme(
+    panel.grid.minor = element_blank(),
+    legend.position = "none",
+    axis.text.y = element_text(size = 10),
+    axis.text.x = element_text(size = 12),
+    axis.title  = element_text(size = 14),
+    plot.title.position = "plot",
+    plot.title = element_text(face = "bold")) +
+  labs(y = expression(~italic(T)[b]~"Minimum"~"(°C)"),
+       x = "Season") +
+  ggtitle("C") +
+  annotate("segment", x = 1, xend = 2, y = y_CA_NM_tbmin, yend = y_CA_NM_tbmin, linewidth = 0.5) +
+  annotate("segment", x = 1, xend = 1, y = y_CA_NM_tbmin - tick_h, yend = y_CA_NM_tbmin, linewidth = 0.5) +
+  annotate("segment", x = 2, xend = 2, y = y_CA_NM_tbmin - tick_h, yend = y_CA_NM_tbmin, linewidth = 0.5) +
+  annotate("text", x = 1.5, y = y_CA_NM_tbmin + text_offset, label = fmt_p(p_CA_NM_spring_tbmin), size = 4.0) +
+  annotate("segment", x = 2, xend = 3, y = y_NM_SW_tbmin, yend = y_NM_SW_tbmin, linewidth = 0.5) +
+  annotate("segment", x = 2, xend = 2, y = y_NM_SW_tbmin - tick_h, yend = y_NM_SW_tbmin, linewidth = 0.5) +
+  annotate("segment", x = 3, xend = 3, y = y_NM_SW_tbmin - tick_h, yend = y_NM_SW_tbmin, linewidth = 0.5) +
+  annotate("text", x = 2.5, y = y_NM_SW_tbmin + text_offset, label = fmt_p(p_NM_spr_win_tbmin), size = 4.0) +
+  coord_cartesian(clip = "off") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.15)))
+p_tbmin_geo
+ggsave(p_tbmin_geo, filename="Fig3_PanelE_tbmin_Vs_group_Scatterplot_ColorByPlaceSeason_2026-08-26.pdf", height=7, width=9, units="in") 
+
+
+# PANEL D: BOXPLOT, TbFlux GEOGRAPHIC AND SEASONAL BOX PLOT COMPARISON
+# Set p-values you'll use in plot
+#p_CA_NM_spring <- 0.0.238   # CA spring vs NM spring # CA spring vs. NM spring was not sig for TbFlux (geog models; emmeans, pairs contrast)
+p_NM_spr_win   <- 0.02   # NM spring vs NM winter # seasonal models; emmeans, pairs contrast)
+
+# keep only finite tbflux (prevents "removed row" warnings)
+plot_df2 <- plot_df %>% dplyr::filter(is.finite(hypo_depth))
+
+# MANUAL bracket y-positions 
+# y_CA_NM <- 11.0   # bracket height for CA spring vs NM spring
+y_NM_SW <- 12   # bracket height for NM spring vs NM winter (set higher to avoid overlap)
+
+p_hypodepth_geo <- ggplot(plot_df2, aes(x = group, y = hypo_depth, color = group)) +
+  scale_color_manual(values = group_cols) +
+  geom_boxplot(aes(fill = after_scale(colorspace::lighten(color, 0.7))), size = 1.0, outlier.shape = NA) +
+  geom_jitter(width = 0.10, size = 3.0, alpha = 0.7) +
+  theme_classic() +
+  theme(
+    panel.grid.minor = element_blank(),
+    legend.position = "none",
+    axis.text.y = element_text(size = 10),
+    axis.text.x = element_text(size = 12),
+    axis.title  = element_text(size = 14),
+    plot.title.position = "plot",
+    plot.title = element_text(face = "bold")) +
+   labs(y="Hypothermia Depth (°C)", 
+             x="Season") +
+  ggtitle("D") +
+  annotate("segment", x = 2, xend = 3, y = y_NM_SW, yend = y_NM_SW, linewidth = 0.5) +
+  annotate("segment", x = 2, xend = 2, y = y_NM_SW - tick_h, yend = y_NM_SW, linewidth = 0.5) +
+  annotate("segment", x = 3, xend = 3, y = y_NM_SW - tick_h, yend = y_NM_SW, linewidth = 0.5) +
+  annotate("text", x = 2.5, y = y_NM_SW + text_offset, label = fmt_p(p_NM_spr_win), size = 4.0) +
+  coord_cartesian(clip = "off") +
+  scale_y_continuous(limits = c(2, 13), breaks = c(2, 4, 6, 8, 10, 12), expand = expansion(mult = c(0, 0.05))
+)
+p_hypodepth_geo
+ggsave(p_hypodepth_geo, filename="Fig3_PanelF_HypoDepth_Vs_group_Scatterplot_ColorByPlaceSeason_2026-08-26.pdf", height=7, width=9, units="in") 
+
+
+#####
+
+# COMBINE ALL PLOTS TO MAKE 4-PANEL FIGURE: 
+library(patchwork)
+Figure3_4PanelSeries <- (m1.p3 + p1 + p_tbmin_geo + p_hypodepth_geo)
+print(Figure3_4PanelSeries)
+ggsave(Figure3_4PanelSeries, filename = "Fig3_Scatterplots_and_Boxplots_2026-08-26.pdf", bg="transparent", height=8, width=9, units="in")
+```
+
+
+
+# FIGURE 4 - HETEROTHERMY INDEX 2-PANEL FIG
+This file gets read into Adobe Illustrator, where I tweaked fonts and aesthetics for paper
+```{r}
+# PANEL A: Plot daily Heterothermy Index using individual colors
+(HI_boxplot <- ggplot(HI_by_day, aes(x=indivID, y=HI, fill=indivID)) +
+  geom_boxplot(alpha=0.6, outlier.shape=NA, width=0.6) +
+  geom_jitter(aes(colour=indivID), width=0.15, alpha=0.7, size=2) +
+  scale_fill_manual(values=c(rr1="#FF8300", rr2="olivedrab3", rr3="slateblue3", rr4="darkturquoise"), 
+  labels=c(rr1="RR1", rr2="RR2", rr3="RR3", rr4="RR4")) +
+  scale_color_manual(values=c(rr1="#FF8300", rr2="olivedrab3", rr3="slateblue3", rr4="darkturquoise"),
+  labels=c(rr1="RR1", rr2="RR2", rr3="RR3", rr4="RR4")) +
+  scale_x_discrete(labels=c(rr1="RR1", rr2="RR2", rr3="RR3", rr4="RR4")) +
+  labs(x="Individual", y="Heterothermy Index (°C)") +
+  theme_classic() +
+  theme(legend.position = "none") +
+        ggtitle("A") + # Assign panel number/header
+        theme(plot.title.position = "plot", # parameter "plot" specifies that you want "title" flush with y-axis
+              plot.title = element_text(face="bold")) + # This makes panel header bold 
+      # This is good for labeling figure panels! Avoids having to manually toy w/ hjust and vjust
+        theme(axis.text.y=element_text(size=10), axis.text.x=element_text(size=12), axis.title=element_text(size=14)
+  ))
+ggsave(HI_boxplot, filename="HeterothermyIndex_Boxplot_ColorByIndividual_2026-08-28.pdf", height=7, width=9, units="in") 
+
+# Prediction grid using factor levels from hi.final
+HI_pred <- expand.grid(
+  TaMin=seq(min(HI_by_day$TaMin, na.rm=TRUE),
+            max(HI_by_day$TaMin, na.rm=TRUE), length.out=200),
+  season=levels(model.frame(hi.final)$season))
+
+# Use the same centering as in your original data
+TaMin_center <- unique(round(HI_by_day$TaMin - HI_by_day$TaMin_c, 10))
+TaMin_center
+
+HI_pred$TaMin_c <- HI_pred$TaMin - TaMin_center[1]
+
+# Fixed-effect predictions
+HI_pred$fit <- predict(hi.final, newdata=HI_pred, re.form=NA)
+
+HI_pred <- expand.grid(
+  TaMin=seq(min(HI_by_day$TaMin, na.rm=TRUE),
+            max(HI_by_day$TaMin, na.rm=TRUE), length.out=200),
+  season=unique(HI_by_day$season))
+
+HI_pred$season <- factor(HI_pred$season,
+                         levels=unique(model.frame(hi.final)$season))
+
+TaMin_center <- unique(round(HI_by_day$TaMin - HI_by_day$TaMin_c, 10))
+HI_pred$TaMin_c <- HI_pred$TaMin - TaMin_center[1]
+
+HI_pred$fit <- predict(hi.final, newdata=HI_pred, re.form=NA)
+
+# prediction lines 
+X <- model.matrix(~ TaMin_c*season, data=HI_pred)
+V <- vcov(hi.final)
+
+HI_pred$SE <- sqrt(diag(X %*% V %*% t(X)))
+HI_pred$lower <- HI_pred$fit - 1.96*HI_pred$SE
+HI_pred$upper <- HI_pred$fit + 1.96*HI_pred$SE
+
+
+# PANEL B: SCATTERPLOT W/ MODEL-FITTED PREDICTION LINES
+(HI_tamin_scatter <- ggplot(HI_by_day, aes(x=TaMin, y=HI, colour=indivID)) +
+  geom_ribbon(data=HI_pred,
+              aes(x=TaMin, ymin=lower, ymax=upper, group=season),
+              inherit.aes=FALSE, fill="grey70", alpha=0.25) +
+  geom_line(data=HI_pred,
+            aes(x=TaMin, y=fit, linetype=season, group=season),
+            inherit.aes=FALSE, colour="black", linewidth=0.8) +
+  geom_point(size=2.5, alpha=0.7) +
+  scale_color_manual(values=c(rr1="#FF8300", rr2="olivedrab3",
+                              rr3="slateblue3", rr4="darkturquoise"),
+                     labels=c(rr1="RR1", rr2="RR2", rr3="RR3", rr4="RR4")) +
+  scale_linetype_manual(values=c(spring="solid", winter="solid")) +
+  labs(x=expression(~italic(T)[a]~Min~"(°C)"),
+       y=" ",
+       colour="Individual",
+       linetype="Season") +
+  theme_classic() +
+  theme(legend.position="none") +
+  ggtitle("B") +
+  theme(plot.title.position="plot",
+        plot.title=element_text(face="bold"),
+        axis.text.y=element_text(size=10),
+        axis.text.x=element_text(size=12),
+        axis.title=element_text(size=14)))
+ggsave(HI_tamin_scatter, filename="HeterothermyIndex_vs_TaMin_Scatter_ColorByIndividual_LinesFromModel_2026-08-29.pdf", height=5, width=9, units="in")
+
+# COMBINE ALL PLOTS TO MAKE 6-PANEL FIGURE: 
+library(patchwork)
+Fig4_HI_index <- (HI_boxplot + HI_tamin_scatter)
+print(Fig4_HI_index)
+ggsave(Fig4_HI_index, filename = "Fig4_HeterothermyIndex_2panel_2026-08-29.pdf", bg="transparent", height=4, width=7, units="in")
+```
+
+
+ ## ---
+ 
+ # END SCRIPT
