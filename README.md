@@ -11,6 +11,6 @@
 
 
 # DATA ARCHIVING
-Raw data are available on FigShare: https://figshare.com/s/c31faa4bf961f6c76cc4
+Raw data are available on FigShare: https://doi.org/10.6084/m9.figshare.35224372
 
 Questions? Contact me at jessie.williamson [at] uwyo.edu.
