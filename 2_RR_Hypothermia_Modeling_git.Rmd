@@ -1838,15 +1838,43 @@ HI ≈ 6°C spent more of the day substantially displaced from normothermy and/o
 ```{r}
 # Read in HI by day index made in 1_RR_Hypothermia_ProcessingStats for Heterothermy modeling
 HI_by_day <- read.csv("HeterothermyIndex_ByDay_2026-08-29.csv", stringsAsFactors = FALSE)
+rr_all_amb <- read.csv("rr_all_amb.csv", stringsAsFactors = FALSE)
+
+# Define time zone and 14:00–14:00 daily aggregation function
+# Need to do this here because this was custom in wrangling script
+tz_used <- "America/Denver"
+
+panel_date_14 <- function(dt, tz_local) {
+  dt_local <- lubridate::with_tz(dt, tz_local)
+  d <- as.Date(dt_local, tz = tz_local)
+  dplyr::if_else(lubridate::hour(dt_local) < 14L, d - 1L, d)
+}
+
+# Convert datetime and date columns to their appropriate classes
+# Need to do this here because this was custom in wrangling script
+rr_all_amb$dt_rr <- as.POSIXct(rr_all_amb$dt_rr, tz = tz_used)
+HI_by_day$plot_date <- as.Date(HI_by_day$plot_date)
 
 # Now get TaMin and TaMax per each bird per day
-HI_by_day <- HI_by_day %>%
-  left_join(
-    minmax_nm %>%
-      dplyr::select(indivID, plot_date = date, TaMin = tamin, TaMax = tamax),
-    by = c("indivID", "plot_date"),
-    relationship = "many-to-one"
-  )
+# Calculate TaMin and TaMax for each 14:00 -> 14:00 cycle
+# Calculate TaMin and TaMax for each 14:00 -> 14:00 cycle
+daily_Ta_range <- rr_all_amb %>%
+  mutate(indivID=as.character(indivID), plot_date=panel_date_14(dt_rr, tz_used), 
+  ta=as.numeric(ta)) %>%
+  filter(!is.na(ta)) %>%
+  group_by(indivID, plot_date) %>%
+  summarise(TaMin=min(ta), TaMax=max(ta), .groups="drop")
+
+# Add daily TaMin and TaMax to daily HI data
+HI_by_day <- HI_by_day %>% left_join(daily_Ta_range, by=c("indivID","plot_date"),
+            relationship = "many-to-one")
+
+# Verify successful join
+stopifnot(nrow(HI_by_day) == 80L,
+          all(is.finite(HI_by_day$TaMin)),
+          all(is.finite(HI_by_day$TaMax)))
+
+HI_by_day %>% select(indivID, season, plot_date, HI, TaMin, TaMax)
 ```
 
 
